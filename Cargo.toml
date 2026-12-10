@@ -1,0 +1,12 @@
+[package]
+name = "superterm"
+version = "0.1.0"
+edition = "2021"
+description = "Terminal-first native app with an editor summoned from the shell."
+
+[dependencies]
+gtk = { version = "0.18", package = "gtk" }
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
