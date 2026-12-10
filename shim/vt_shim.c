@@ -9,6 +9,7 @@ typedef struct {
   uint32_t bg;     // 0xRRGGBB, already resolved (inverse applied).
   uint32_t flags;  // GHOSTTY_STYLE_FLAG_* bits | underline style << 8.
 } StCell;
+#define ST_WIDE_SHIFT 28  // GhosttyCellWide in the top flag bits.
 
 typedef struct {
   GhosttyTerminal term;
@@ -114,7 +115,11 @@ int st_vt_snapshot(StVt* vt, StCell* out, size_t n_out, uint32_t* cur_x, uint32_
         ghostty_render_state_row_cells_get(vt->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &buf);
         c->cp = buf.len ? cps[0] : 0;
       }
-      c->flags = st.flags;
+      GhosttyCell raw = 0;
+      GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
+      ghostty_render_state_row_cells_get(vt->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw);
+      ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &wide);
+      c->flags = st.flags | (uint32_t)wide << ST_WIDE_SHIFT;
       c->fg = (st.flags & GHOSTTY_STYLE_FLAG_INVERSE) ? bgc : fg;
       c->bg = (st.flags & GHOSTTY_STYLE_FLAG_INVERSE) ? fg : bgc;
     }

@@ -4,6 +4,7 @@ use crate::vt::{Vt, FLAG_BOLD, FLAG_ITALIC, FLAG_UNDERLINE_MASK};
 use gtk::cairo::{Context, FontSlant, FontWeight, ImageSurface};
 use gtk::gdk::{self, keys::constants as k, ModifierType};
 use gtk::glib::{self, IOCondition, Propagation};
+use gtk::pango;
 use gtk::prelude::*;
 use std::cell::RefCell;
 use std::path::Path;
@@ -11,6 +12,9 @@ use std::rc::Rc;
 
 const FONT: &str = "DejaVu Sans Mono";
 const FONT_PX: f64 = 15.0;
+/// Accent colour marking the focused pane (terminal bar, editor tab strip).
+pub const ACCENT: u32 = 0x3794ff;
+const FOCUS_BAR_PX: f64 = 3.0;
 const SCROLL_ROWS: isize = 3;
 
 pub struct Term {
@@ -120,6 +124,14 @@ impl Term {
             t.draw(cr);
             Propagation::Stop
         });
+        term.area.connect_focus_in_event(|a, _| {
+            a.queue_draw();
+            Propagation::Proceed
+        });
+        term.area.connect_focus_out_event(|a, _| {
+            a.queue_draw();
+            Propagation::Proceed
+        });
         let t = term.clone();
         term.area
             .connect_size_allocate(move |_, r| t.fit(r.width(), r.height()));
@@ -193,12 +205,18 @@ impl Term {
         let Some(snap) = self.vt.borrow_mut().snapshot() else {
             return;
         };
-        let (cw, ch, asc) = self.cell;
+        let (cw, ch, _) = self.cell;
         rgb(cr, snap.bg);
         let _ = cr.paint();
         let cols = self.vt.borrow().cols as usize;
+        let layout = self.area.create_pango_layout(None);
         for (i, c) in snap.cells.iter().enumerate() {
+            let n_cols = c.n_cols();
+            if n_cols == 0 {
+                continue;
+            }
             let (x, y) = ((i % cols) as f64 * cw, (i / cols) as f64 * ch);
+            let w = n_cols as f64 * cw;
             let is_cursor = snap.cursor == Some(((i % cols) as u32, (i / cols) as u32));
             let (fg, bg) = if is_cursor {
                 (c.bg, c.fg)
@@ -207,19 +225,35 @@ impl Term {
             };
             if bg != snap.bg || is_cursor {
                 rgb(cr, bg);
-                cr.rectangle(x, y, cw, ch);
+                cr.rectangle(x, y, w, ch);
                 let _ = cr.fill();
             }
-            rgb(cr, fg);
             if let Some(g) = char::from_u32(c.cp).filter(|g| *g != ' ' && c.cp != 0) {
-                set_font(cr, c.flags & FLAG_BOLD != 0, c.flags & FLAG_ITALIC != 0);
-                cr.move_to(x, y + asc);
-                let _ = cr.show_text(&g.to_string());
+                let mut font = pango::FontDescription::from_string(FONT);
+                font.set_absolute_size(FONT_PX * pango::SCALE as f64);
+                if c.flags & FLAG_BOLD != 0 {
+                    font.set_weight(pango::Weight::Bold);
+                }
+                if c.flags & FLAG_ITALIC != 0 {
+                    font.set_style(pango::Style::Italic);
+                }
+                let attrs = pango::AttrList::new();
+                let ch16 = |shift: u32| (fg >> shift & 255) as u16 * 257;
+                attrs.insert(pango::AttrColor::new_foreground(ch16(16), ch16(8), ch16(0)));
+                layout.set_font_description(Some(&font));
+                layout.set_attributes(Some(&attrs));
+                layout.set_text(&g.to_string());
+                gtk::render_layout(&self.area.style_context(), cr, x, y, &layout);
             }
             if c.flags & FLAG_UNDERLINE_MASK != 0 {
-                cr.rectangle(x, y + ch - 2.0, cw, 1.0);
+                cr.rectangle(x, y + ch - 2.0, w, 1.0);
                 let _ = cr.fill();
             }
+        }
+        if self.area.has_focus() {
+            rgb(cr, ACCENT);
+            cr.rectangle(0., 0., self.area.allocated_width() as f64, FOCUS_BAR_PX);
+            let _ = cr.fill();
         }
     }
 }

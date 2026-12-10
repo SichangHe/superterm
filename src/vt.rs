@@ -15,6 +15,18 @@ pub struct Cell {
 pub const FLAG_BOLD: u32 = 1;
 pub const FLAG_ITALIC: u32 = 2;
 pub const FLAG_UNDERLINE_MASK: u32 = 0x700;
+const WIDE_SHIFT: u32 = 28;
+
+impl Cell {
+    /// Columns drawn by this cell: 2 for a wide head, 0 for its spacer tail, else 1.
+    pub fn n_cols(&self) -> u8 {
+        match self.flags >> WIDE_SHIFT {
+            1 => 2,
+            2 => 0,
+            _ => 1,
+        }
+    }
+}
 
 extern "C" {
     fn st_vt_new(cols: u16, rows: u16) -> *mut c_void;

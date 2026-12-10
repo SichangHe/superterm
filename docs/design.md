@@ -20,7 +20,7 @@
 - `src/ctl.rs`: unix socket, one line per connection
   - `open ABS_PATH`, `send ESCAPED_TEXT`
   - client side is the same binary (`superterm open FILE`), found via `$SUPERTERM_SOCK` in the shell env
-- `src/main.rs`: arg dispatch, window wiring, global keys (F6, Ctrl+S, Ctrl+W)
+- `src/main.rs`: arg dispatch, window wiring, global keys (F6, Ctrl+S, Ctrl+W, Ctrl+PageUp/Down); focus cue = accent bar on terminal / notebook header; notebook is unfocusable so keys stay in views
 
 ## Build
 - `scripts/build-vt.sh` pins ghostty commit + Zig version, outputs to git-ignored `data/vt`

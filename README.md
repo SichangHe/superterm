@@ -30,7 +30,7 @@ superterm open FILE   # open FILE in the editor pane (put target/debug on PATH)
 superterm send TEXT   # type TEXT into the terminal (escapes: \n \r \t \e)
 ```
 
-Keys: `F6` swap focus terminal/editor, `Ctrl+S` save, `Ctrl+W` close tab (no save prompt),
+Keys: `F6` swap focus terminal/editor, `Ctrl+S` save, `Ctrl+W` close tab (confirms if unsaved),
 Mouse wheel scrolls terminal history.
 
 ## Test

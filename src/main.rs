@@ -11,7 +11,11 @@ use gtk::glib::Propagation;
 use gtk::prelude::*;
 
 const CSS: &str = "textview, textview text { background: #1e1e1e; color: #d4d4d4; font-family: 'DejaVu Sans Mono'; font-size: 11pt; }
-notebook header { background: #2b2b2b; }";
+notebook header { background: #2b2b2b; border-bottom: 3px solid #2b2b2b; }
+notebook.active header { border-bottom-color: #3794ff; }
+notebook tab label { color: #f0f0f0; font-weight: bold; }
+notebook tab:not(:checked) label { color: #b0b0b0; }
+notebook tab:checked { background: #3c3c3c; }";
 
 fn usage() -> String {
     "usage: superterm            run the app\n       superterm open FILE  open FILE in the editor pane (inside a superterm shell)\n       superterm send TEXT  type TEXT into the terminal (escapes: \\n \\r \\t \\e)".into()
@@ -84,19 +88,21 @@ fn run() -> Result<(), String> {
     })
     .map_err(|e| format!("{}: {e}", sock.display()))?;
 
-    // F6 swaps focus; Ctrl+S saves and Ctrl+W closes the current editor tab.
+    // F6 swaps focus; Ctrl+PageUp/PageDown switch tabs (the unfocusable notebook can't); Ctrl+S saves and Ctrl+W closes the current editor tab.
     let (t, ed) = (term.clone(), editor.clone());
     win.connect_key_press_event(move |w, ev| {
         let ctrl = ev.state().contains(ModifierType::CONTROL_MASK);
         let in_editor = w.focused_widget().is_some_and(|f| f.is_ancestor(&ed.nb));
         match ev.keyval() {
             k::F6 if ed.nb.is_visible() && in_editor => t.area.grab_focus(),
-            k::F6 if ed.nb.is_visible() => ed.nb.grab_focus(),
+            k::F6 if ed.nb.is_visible() => ed.focus_current(),
             k::s if ctrl && in_editor => {
                 if let Err(e) = ed.save() {
                     eprintln!("superterm: {e}");
                 }
             }
+            k::Page_Up if ctrl && in_editor => ed.nb.prev_page(),
+            k::Page_Down if ctrl && in_editor => ed.nb.next_page(),
             k::w if ctrl && in_editor => {
                 if !ed.close_current() {
                     ed.nb.hide();
@@ -106,6 +112,15 @@ fn run() -> Result<(), String> {
             _ => return Propagation::Proceed,
         }
         Propagation::Stop
+    });
+    let nb = editor.nb.clone();
+    win.connect_set_focus(move |_, f| {
+        let ctx = nb.style_context();
+        if f.is_some_and(|f| f.is_ancestor(&nb)) {
+            ctx.add_class("active");
+        } else {
+            ctx.remove_class("active");
+        }
     });
     win.connect_destroy(|_| gtk::main_quit());
     gtk::main();
