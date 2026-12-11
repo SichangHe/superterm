@@ -5,8 +5,10 @@ edition = "2021"
 description = "Terminal-first native app with an editor summoned from the shell."
 
 [dependencies]
-gtk = { version = "0.18", package = "gtk" }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
 libc = "0.2"
+smol = "2"
 
 [build-dependencies]
 cc = "1"

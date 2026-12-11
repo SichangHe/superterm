@@ -1,7 +1,6 @@
 //! Control socket: lets programs in the terminal drive the app (`superterm open FILE`).
 //! Protocol: one line per connection, `open ABS_PATH` or `send TEXT` (TEXT uses `\n \r \t \e \\` escapes).
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -47,23 +46,25 @@ fn parse(line: &str) -> Option<Cmd> {
     }
 }
 
-/// Listens on `path`, calling `on_cmd` on the GLib main loop for each valid command.
-pub fn listen(path: &Path, on_cmd: impl Fn(Cmd) + 'static) -> std::io::Result<()> {
+/// Accepts connections on a thread; valid commands arrive on the returned channel.
+pub fn listen(path: &Path) -> std::io::Result<smol::channel::Receiver<Cmd>> {
     let _ = std::fs::remove_file(path);
     let l = UnixListener::bind(path)?;
-    l.set_nonblocking(true)?;
-    gtk::glib::source::unix_fd_add_local(l.as_raw_fd(), gtk::glib::IOCondition::IN, move |_, _| {
-        while let Ok((s, _)) = l.accept() {
-            let _ = s.set_nonblocking(false);
+    let (tx, rx) = smol::channel::unbounded();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
             let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
             let mut line = String::new();
             if BufReader::new(s).read_line(&mut line).is_ok() {
-                parse(&line).map(&on_cmd);
+                if let Some(cmd) = parse(&line) {
+                    if tx.send_blocking(cmd).is_err() {
+                        return;
+                    }
+                }
             }
         }
-        gtk::glib::ControlFlow::Continue
     });
-    Ok(())
+    Ok(rx)
 }
 
 /// Sends one command line to the app named by `SUPERTERM_SOCK`.

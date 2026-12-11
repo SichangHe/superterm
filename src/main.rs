@@ -1,21 +1,13 @@
-//! Super term: a native terminal (libghostty-vt) with an editor pane summoned from the shell.
+//! Super term: a native terminal (libghostty-vt) with an editor pane summoned from the shell. UI: GPUI.
 mod ctl;
-mod editor;
 mod pty;
 mod term;
 mod vt;
 
 use ctl::Cmd;
-use gtk::gdk::{keys::constants as k, ModifierType};
-use gtk::glib::Propagation;
-use gtk::prelude::*;
-
-const CSS: &str = "textview, textview text { background: #1e1e1e; color: #d4d4d4; font-family: 'DejaVu Sans Mono'; font-size: 11pt; }
-notebook header { background: #2b2b2b; border-bottom: 3px solid #2b2b2b; }
-notebook.active header { border-bottom-color: #3794ff; }
-notebook tab label { color: #f0f0f0; font-weight: bold; }
-notebook tab:not(:checked) label { color: #b0b0b0; }
-notebook tab:checked { background: #3c3c3c; }";
+use gpui::{prelude::*, *};
+use gpui_platform::application;
+use term::{Term, ACCENT};
 
 fn usage() -> String {
     "usage: superterm            run the app\n       superterm open FILE  open FILE in the editor pane (inside a superterm shell)\n       superterm send TEXT  type TEXT into the terminal (escapes: \\n \\r \\t \\e)".into()
@@ -41,89 +33,190 @@ fn main() {
     }
 }
 
+/// Placeholder editor pane: file tabs plus the top of the active file as plain text.
+struct Editor {
+    /// `(path, contents)` per tab.
+    tabs: Vec<(String, String)>,
+    active: usize,
+}
+
+/// Root view: terminal on the left, editor pane on the right once a file is opened.
+struct Root {
+    term: Term,
+    editor: Editor,
+    term_focus: FocusHandle,
+    editor_focus: FocusHandle,
+}
+
+impl Root {
+    fn open(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        let text = std::fs::read_to_string(path)?;
+        let name = path.to_string_lossy().into_owned();
+        match self.editor.tabs.iter().position(|t| t.0 == name) {
+            Some(i) => {
+                self.editor.tabs[i].1 = text;
+                self.editor.active = i;
+            }
+            None => {
+                self.editor.tabs.push((name, text));
+                self.editor.active = self.editor.tabs.len() - 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn editor_keys(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = ev.keystroke.modifiers;
+        let n = self.editor.tabs.len();
+        match ev.keystroke.key.as_str() {
+            "w" if m.control || m.platform => {
+                self.editor.tabs.remove(self.editor.active);
+                self.editor.active = self.editor.active.min(n.saturating_sub(2));
+                if n == 1 {
+                    self.term_focus.focus(window, cx);
+                }
+            }
+            "pageup" if m.control => self.editor.active = (self.editor.active + n - 1) % n,
+            "pagedown" if m.control => self.editor.active = (self.editor.active + 1) % n,
+            _ => return,
+        }
+        cx.notify();
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_editor = !self.editor.tabs.is_empty();
+        let size = window.viewport_size();
+        let term_w = if has_editor { size.width / 2. } else { size.width };
+        let term_focused = self.term_focus.is_focused(window);
+        let editor_focused = self.editor_focus.is_focused(window);
+        let term = div()
+            .id("term")
+            .track_focus(&self.term_focus)
+            .w(term_w)
+            .h_full()
+            .border_t_3()
+            .border_color(if term_focused { rgb(ACCENT) } else { rgb(0x1e1e1e) })
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "f6" && !this.editor.tabs.is_empty() {
+                    this.editor_focus.focus(window, cx);
+                } else {
+                    this.term.key_down(&ev.keystroke, cx);
+                }
+            }))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                let lines = ev.delta.pixel_delta(this.term.cell_h(window)).y / this.term.cell_h(window);
+                this.term.scroll(-lines);
+                cx.notify();
+            }))
+            .on_click(cx.listener(|this, _, window, cx| this.term_focus.focus(window, cx)))
+            .child(self.term.view(term_w, size.height, window, cx));
+        let root = div().flex().size_full().bg(rgb(0x1e1e1e)).child(term);
+        if !has_editor {
+            return root;
+        }
+        let ed = &self.editor;
+        let tabs = ed.tabs.iter().enumerate().map(|(i, (p, _))| {
+            let name = p.rsplit('/').next().unwrap_or(p).to_string();
+            div()
+                .px_3()
+                .py_1()
+                .text_color(rgb(if i == ed.active { 0xf0f0f0 } else { 0xb0b0b0 }))
+                .bg(rgb(if i == ed.active { 0x3c3c3c } else { 0x2b2b2b }))
+                .child(name)
+        });
+        let body = ed.tabs[ed.active].1.lines().take(80).map(|l| div().h(px(18.)).child(l.to_string()));
+        root.child(
+            div()
+                .id("editor")
+                .track_focus(&self.editor_focus)
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "f6" {
+                        this.term_focus.focus(window, cx);
+                    } else {
+                        this.editor_keys(ev, window, cx);
+                    }
+                }))
+                .on_click(cx.listener(|this, _, window, cx| this.editor_focus.focus(window, cx)))
+                .flex_col()
+                .flex()
+                .w(size.width - term_w)
+                .h_full()
+                .border_t_3()
+                .border_color(if editor_focused { rgb(ACCENT) } else { rgb(0x2b2b2b) })
+                .text_color(rgb(0xd4d4d4))
+                .child(div().flex().bg(rgb(0x2b2b2b)).children(tabs))
+                .child(
+                    div()
+                        .flex_col()
+                        .flex()
+                        .p_2()
+                        .font_family(term::FONT)
+                        .child("[placeholder editor: read-only text preview]")
+                        .children(body),
+                ),
+        )
+    }
+}
+
 // 🧑 "Terminal plus editor experience. ... the inverse of, VS Code, and still be native."
 // Terminal is the main surface; the editor pane appears only when a shell asks for a file.
 fn run() -> Result<(), String> {
-    gtk::init().map_err(|e| e.to_string())?;
-    let css = gtk::CssProvider::new();
-    css.load_from_data(CSS.as_bytes())
-        .map_err(|e| e.to_string())?;
-    let screen = gtk::gdk::Screen::default().ok_or("no display")?;
-    gtk::StyleContext::add_provider_for_screen(
-        &screen,
-        &css,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
-
     let sock = ctl::sock_path();
-    let term = term::Term::new(&sock)?;
-    let editor = editor::Editor::new();
-    let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
-    paned.pack1(&term.area, true, false);
-    paned.pack2(&editor.nb, true, false);
-    let win = gtk::Window::new(gtk::WindowType::Toplevel);
-    win.set_title("Super term");
-    win.set_default_size(1280, 720);
-    win.add(&paned);
-    win.show_all();
-    editor.nb.hide();
-    term.area.grab_focus();
-
-    let show_editor = {
-        let (paned, ed) = (paned.clone(), editor.clone());
-        move || {
-            if !ed.nb.is_visible() {
-                ed.nb.show();
-                paned.set_position(paned.allocated_width() / 2);
-            }
-        }
-    };
-    let (t, ed) = (term.clone(), editor.clone());
-    ctl::listen(&sock, move |cmd| match cmd {
-        Cmd::Open(p) => match ed.open(&p) {
-            Ok(()) => show_editor(),
-            Err(e) => eprintln!("superterm: {e}"),
-        },
-        Cmd::Send(b) => t.send(&b),
-    })
-    .map_err(|e| format!("{}: {e}", sock.display()))?;
-
-    // F6 swaps focus; Ctrl+PageUp/PageDown switch tabs (the unfocusable notebook can't); Ctrl+S saves and Ctrl+W closes the current editor tab.
-    let (t, ed) = (term.clone(), editor.clone());
-    win.connect_key_press_event(move |w, ev| {
-        let ctrl = ev.state().contains(ModifierType::CONTROL_MASK);
-        let in_editor = w.focused_widget().is_some_and(|f| f.is_ancestor(&ed.nb));
-        match ev.keyval() {
-            k::F6 if ed.nb.is_visible() && in_editor => t.area.grab_focus(),
-            k::F6 if ed.nb.is_visible() => ed.focus_current(),
-            k::s if ctrl && in_editor => {
-                if let Err(e) = ed.save() {
-                    eprintln!("superterm: {e}");
-                }
-            }
-            k::Page_Up if ctrl && in_editor => ed.nb.prev_page(),
-            k::Page_Down if ctrl && in_editor => ed.nb.next_page(),
-            k::w if ctrl && in_editor => {
-                if !ed.close_current() {
-                    ed.nb.hide();
-                    t.area.grab_focus();
-                }
-            }
-            _ => return Propagation::Proceed,
-        }
-        Propagation::Stop
+    let rx = ctl::listen(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
+    let (pty, out_rx) = pty::Pty::spawn(80, 24, &sock)
+        .map(|p| (p, term::spawn_reader(p)))
+        .map_err(|e| format!("pty: {e}"))?;
+    application().run(move |cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    let term_focus = cx.focus_handle();
+                    term_focus.focus(window, cx);
+                    cx.spawn(async move |this: WeakEntity<Root>, cx| {
+                        while let Ok(cmd) = rx.recv().await {
+                            let _ = this.update(cx, |this, cx| {
+                                match cmd {
+                                    Cmd::Open(p) => {
+                                        if let Err(e) = this.open(&p) {
+                                            eprintln!("superterm: {}: {e}", p.display());
+                                        }
+                                    }
+                                    Cmd::Send(b) => this.term.send(&b),
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                    cx.spawn(async move |this: WeakEntity<Root>, cx| {
+                        while let Ok(bytes) = out_rx.recv().await {
+                            let _ = this.update(cx, |this, cx| {
+                                this.term.feed(&bytes);
+                                cx.notify();
+                            });
+                        }
+                        let _ = cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                    Root {
+                        term: Term::new(pty, cx).expect("libghostty-vt init failed"),
+                        editor: Editor { tabs: vec![], active: 0 },
+                        term_focus,
+                        editor_focus: cx.focus_handle(),
+                    }
+                })
+            },
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
     });
-    let nb = editor.nb.clone();
-    win.connect_set_focus(move |_, f| {
-        let ctx = nb.style_context();
-        if f.is_some_and(|f| f.is_ancestor(&nb)) {
-            ctx.add_class("active");
-        } else {
-            ctx.remove_class("active");
-        }
-    });
-    win.connect_destroy(|_| gtk::main_quit());
-    gtk::main();
     let _ = std::fs::remove_file(&sock);
     Ok(())
 }

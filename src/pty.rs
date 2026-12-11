@@ -4,6 +4,7 @@ use std::io;
 use std::os::fd::RawFd;
 use std::path::Path;
 
+#[derive(Clone, Copy)]
 pub struct Pty {
     pub fd: RawFd,
 }
@@ -78,5 +79,14 @@ impl Pty {
         };
         // SAFETY: `fd` is a pty master and `ws` is valid.
         unsafe { libc::ioctl(self.fd, libc::TIOCSWINSZ, &ws) };
+    }
+}
+
+impl Pty {
+    /// Blocks until the master is readable or hung up.
+    pub fn wait_readable(&self) {
+        let mut p = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: `p` is a valid pollfd and nfds is 1.
+        unsafe { libc::poll(&mut p, 1, -1) };
     }
 }

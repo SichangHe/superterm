@@ -1,10 +1,12 @@
 // Test helper: sends real X key events via XTEST. usage: xkeys ARG...
+// Also `wheel:N` (N clicks, negative = up, at (300,300)) and `resize:W,H` (resizes the app's top-level window; no WM needed).
 // ARG is `t:TEXT` (typed literally) or `[ctrl+|shift+|alt+]KEYSYM` (e.g. Return, F6, ctrl+s).
 #include <X11/Xlib.h>
 #include <X11/XKBlib.h>
 #include <X11/keysym.h>
 #include <X11/extensions/XTest.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -31,7 +33,20 @@ int main(int argc, char** argv) {
       else if (!strncmp(a, "alt+", 4)) mods |= 4, a += 4;
       else break;
     }
-    if (!strncmp(a, "t:", 2)) {  // Literal text: shift when the keycode needs it.
+    if (!strncmp(a, "wheel:", 6)) {
+      int n = atoi(a + 6), b = n < 0 ? 4 : 5;
+      XTestFakeMotionEvent(d, 0, 300, 300, 0);
+      for (int k = abs(n); k--;) { XTestFakeButtonEvent(d, b, True, 0); XTestFakeButtonEvent(d, b, False, 0); }
+      XFlush(d);
+      usleep(30000);
+    } else if (!strncmp(a, "resize:", 7)) {
+      unsigned w, h, nc;
+      Window r, p, *c;
+      sscanf(a + 7, "%u,%u", &w, &h);
+      XQueryTree(d, DefaultRootWindow(d), &r, &p, &c, &nc);
+      if (nc) XResizeWindow(d, c[nc - 1], w, h);
+      XFlush(d);
+    } else if (!strncmp(a, "t:", 2)) {  // Literal text: shift when the keycode needs it.
       for (a += 2; *a; a++) {
         KeySym ks = (unsigned char)*a;  // Latin-1 keysyms equal their codepoints.
         KeyCode kc = XKeysymToKeycode(d, ks);
