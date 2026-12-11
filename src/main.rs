@@ -91,7 +91,7 @@ impl Render for Root {
         let term_w = if has_editor { size.width / 2. } else { size.width };
         let term_focused = self.term_focus.is_focused(window);
         let editor_focused = self.editor_focus.is_focused(window);
-        let term = div()
+        let mut term = div()
             .id("term")
             .track_focus(&self.term_focus)
             .w(term_w)
@@ -102,16 +102,36 @@ impl Render for Root {
                 if ev.keystroke.key == "f6" && !this.editor.tabs.is_empty() {
                     this.editor_focus.focus(window, cx);
                 } else {
-                    this.term.key_down(&ev.keystroke, cx);
+                    this.term.key_down(&ev.keystroke, ev.is_held, cx);
                 }
+                cx.notify();
             }))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                 let lines = ev.delta.pixel_delta(this.term.cell_h(window)).y / this.term.cell_h(window);
-                this.term.scroll(-lines);
+                this.term.scroll(lines, ev, window);
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                this.term.mouse_move(ev, window);
                 cx.notify();
             }))
             .on_click(cx.listener(|this, _, window, cx| this.term_focus.focus(window, cx)))
             .child(self.term.view(term_w, size.height, window, cx));
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            term = term
+                .on_mouse_down(button, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.term.mouse_down(ev, window, cx);
+                    cx.notify();
+                }))
+                .on_mouse_up(button, cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    this.term.mouse_up(ev, window, cx);
+                    cx.notify();
+                }))
+                .on_mouse_up_out(button, cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    this.term.mouse_up(ev, window, cx);
+                    cx.notify();
+                }));
+        }
         let root = div().flex().size_full().bg(rgb(0x1e1e1e)).child(term);
         if !has_editor {
             return root;

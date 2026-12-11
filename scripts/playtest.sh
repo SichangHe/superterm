@@ -5,7 +5,7 @@
 set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d /tmp/playtest.XXX)
-cleanup() { kill "${app:-}" "${xvfb:-}" 2>/dev/null; }
+cleanup() { kill "${app:-}" "${xvfb:-}" 2>/dev/null; tmux -L st kill-server 2>/dev/null; }
 trap cleanup EXIT
 rc=0
 fail() { echo "FAIL: $*" >&2; rc=1; }
@@ -40,5 +40,67 @@ sleep 1.5; shot editor-open
 "$bin" send 'echo cols=$(tput cols)\n'; sleep 0.5; shot half-cols
 keys F6; shot editor-focus; keys ctrl+w; shot after-close; keys F6; shot terminal-focus
 keys resize:900,500; sleep 1; "$bin" send 'echo cols=$(tput cols) lines=$(tput lines)\n'; sleep 0.7; shot resized
+
+# --- input: selection/clipboard, paste, mouse reporting, key encoding, vim, tmux ---
+keys F6 ctrl+w                       # close the last editor tab: full-width terminal
+at() { echo "$((9 * $1 + 8)),$((3 + 19 * $2 + 9))"; }  # cell COL ROW -> pixel centre
+drag() { keys "mv:$(at $1 $2)" bd:1 "mv:$(at $3 $4)" bu:1; }
+check() { [ "$(cat "$1" 2>/dev/null)" = "$2" ] || fail "$3: want [$2] got [$(cat "$1" 2>/dev/null)]"; }
+send() { "$bin" send "$1"; sleep 0.5; }
+# `cap N FILE` captures N raw bytes the terminal sends the shell, shown as `cat -v`, into FILE.
+printf '%s\n' 'cap() { stty raw -echo; head -c "$1" | cat -v > "$2"; stty sane; }' > "$work/cap.sh"
+send ". $work/cap.sh; clear; echo SELECT-ME-please\n"
+shot sel-before
+drag 0 0 15 0; shot sel-drag
+keys ctrl+shift+c
+send 'cat > '"$work"'/paste1.txt\n'; keys ctrl+shift+v Return ctrl+d
+check "$work/paste1.txt" "SELECT-ME-please" "drag-select copy -> paste roundtrip"
+send 'clear; echo alpha beta-gamma delta\n'
+keys "mv:$(at 8 0)" bd:1 bu:1 bd:1 bu:1; shot sel-word      # double click on `beta-gamma`
+keys ctrl+shift+c
+send 'cat > '"$work"'/paste2.txt\n'; keys ctrl+shift+v Return ctrl+d
+check "$work/paste2.txt" "beta-gamma" "double-click word copy"
+send 'clear; echo line one; echo line two\n'
+keys "mv:$(at 3 0)" bd:1 bu:1 bd:1 bu:1 bd:1 bu:1; shot sel-line
+keys ctrl+shift+c
+send 'cat > '"$work"'/paste3.txt\n'; keys ctrl+shift+v Return ctrl+d
+check "$work/paste3.txt" "line one" "triple-click line copy"
+# bracketed paste: the clipboard still holds `line one`
+send 'printf "\\e[?2004h"; cap 20 '"$work"'/bp.txt; printf "\\e[?2004l"\n'
+keys ctrl+shift+v
+check "$work/bp.txt" '^[[200~line one^[[201~' "bracketed paste"
+# key encoder: app cursor keys, kitty keyboard, alt
+send 'printf "\\e[?1h"; cap 3 '"$work"'/k1.txt; printf "\\e[?1l"\n'; keys Up
+check "$work/k1.txt" '^[OA' "app cursor mode Up"
+send 'printf "\\e[>1u"; cap 5 '"$work"'/k2.txt; printf "\\e[<u"\n'; keys Escape
+check "$work/k2.txt" '^[[27u' "kitty disambiguate Escape"
+send 'cap 2 '"$work"'/k3.txt\n'; keys alt+b
+check "$work/k3.txt" '^[b' "alt+b"
+# mouse reporting (SGR press+release = 2 x 10 bytes)
+send 'printf "\\e[?1000h\\e[?1006h"; cap 18 '"$work"'/m1.txt; printf "\\e[?1000l"\n'
+keys "mv:$(at 5 3)" bd:1 bu:1
+check "$work/m1.txt" '^[[<0;6;4M^[[<0;6;4m' "SGR mouse click report"
+send 'clear\n'
+# vim with mouse: click moves the cursor
+seq -f 'line %g abcdefghijklmnop' 1 40 > "$work/v.txt"
+send "vim -u NONE -N -c 'set mouse=a ttymouse=sgr' $work/v.txt\n"; sleep 1
+keys "mv:$(at 12 4)" bd:1 bu:1
+send ":call writefile([line('.').','.col('.')], '$work/vim.txt')\n"
+check "$work/vim.txt" "5,13" "vim click position"
+drag 8 6 20 9; shot vim-visual-drag
+keys Escape; keys wheel:5; shot vim-wheel
+send ':qa!\n'
+# tmux with mouse: click selects pane
+printf 'set -g mouse on\n' > "$work/tmux.conf"
+send 'clear; tmux -L st -f '"$work"'/tmux.conf new -s st \\; split-window -h\n'; sleep 1
+keys ctrl+b t:c; sleep 0.5; shot tmux-ctrl-b-c; keys ctrl+b t:p
+keys "mv:$(at 5 5)" bd:1 bu:1
+send 'echo $TMUX_PANE > '"$work"'/tmux1.txt\n'
+keys "mv:$(at 70 5)" bd:1 bu:1
+send 'echo $TMUX_PANE > '"$work"'/tmux2.txt\n'; shot tmux-split
+check "$work/tmux1.txt" "%0" "tmux click left pane"
+check "$work/tmux2.txt" "%1" "tmux click right pane"
+send 'seq 1 200\n'; keys wheel:-10,700,300; shot tmux-wheel
+send 'q'; send 'tmux -L st kill-server\n'
 echo "screenshots: $work"
 exit $rc

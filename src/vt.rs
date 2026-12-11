@@ -15,6 +15,7 @@ pub struct Cell {
 pub const FLAG_BOLD: u32 = 1;
 pub const FLAG_ITALIC: u32 = 2;
 pub const FLAG_UNDERLINE_MASK: u32 = 0x700;
+pub const FLAG_SELECTED: u32 = 1 << 27;
 const WIDE_SHIFT: u32 = 28;
 
 impl Cell {
@@ -36,6 +37,34 @@ extern "C" {
     fn st_vt_scroll(vt: *mut c_void, delta: isize);
     fn st_vt_scroll_bottom(vt: *mut c_void);
     fn st_vt_take_reply(vt: *mut c_void, out: *mut u8, cap: usize) -> usize;
+    fn st_vt_mode(vt: *mut c_void, which: i32) -> bool;
+    fn st_vt_mouse_tracking(vt: *mut c_void) -> bool;
+    fn st_vt_key(
+        vt: *mut c_void,
+        key: u32,
+        mods: u16,
+        consumed: u16,
+        utf8: *const u8,
+        n_utf8: usize,
+        unshifted: u32,
+        repeat: i32,
+        out: *mut u8,
+        cap: usize,
+    ) -> usize;
+    fn st_vt_mouse(
+        vt: *mut c_void,
+        action: i32,
+        button: i32,
+        mods: u16,
+        x: f32,
+        y: f32,
+        any_pressed: i32,
+        out: *mut u8,
+        cap: usize,
+    ) -> usize;
+    fn st_vt_paste(vt: *mut c_void, data: *mut u8, n: usize, out: *mut u8, cap: usize) -> usize;
+    fn st_vt_select(vt: *mut c_void, kind: i32, x0: u16, y0: u16, x1: u16, y1: u16) -> i32;
+    fn st_vt_selection_text(vt: *mut c_void, out: *mut u8, cap: usize) -> usize;
     fn st_vt_snapshot(
         vt: *mut c_void,
         out: *mut Cell,
@@ -45,6 +74,42 @@ extern "C" {
         visible: *mut u32,
         bg: *mut u32,
     ) -> i32;
+}
+
+/// Terminal modes the UI branches on.
+#[derive(Clone, Copy)]
+pub enum Mode {
+    AltScreen = 1,
+    AlternateScroll = 2,
+}
+
+#[derive(Clone, Copy)]
+pub enum MouseAction {
+    Press = 0,
+    Release = 1,
+    Motion = 2,
+}
+
+/// What a selection is made of; coordinates are viewport cells.
+#[derive(Clone, Copy)]
+pub enum Select {
+    Clear = -1,
+    /// Cells between the two points.
+    Range = 0,
+    /// The word at the first point.
+    Word = 1,
+    /// The line at the first point.
+    Line = 2,
+}
+
+/// A key press for the encoder: `key` is a `GHOSTTY_KEY_*` value, mods are `GHOSTTY_MODS_*` bits.
+pub struct KeyPress<'a> {
+    pub key: u32,
+    pub mods: u16,
+    pub consumed: u16,
+    pub text: &'a str,
+    pub unshifted: char,
+    pub repeat: bool,
 }
 
 pub struct Snapshot {
@@ -96,6 +161,58 @@ impl Vt {
         // SAFETY: `raw` is live and `buf` has the stated capacity.
         let n = unsafe { st_vt_take_reply(self.raw, buf.as_mut_ptr(), buf.len()) };
         buf[..n].to_vec()
+    }
+
+    pub fn mode(&self, m: Mode) -> bool {
+        // SAFETY: `raw` is live.
+        unsafe { st_vt_mode(self.raw, m as i32) }
+    }
+
+    /// Whether the app asked for mouse reports.
+    pub fn mouse_tracking(&self) -> bool {
+        // SAFETY: `raw` is live.
+        unsafe { st_vt_mouse_tracking(self.raw) }
+    }
+
+    /// Bytes for a key press under the terminal's current modes (cursor keys, kitty protocol, ...).
+    pub fn encode_key(&mut self, k: &KeyPress) -> Vec<u8> {
+        let mut buf = [0u8; 64];
+        // SAFETY: `raw` is live; `text` and `buf` are valid for the stated lengths.
+        let n = unsafe {
+            st_vt_key(self.raw, k.key, k.mods, k.consumed, k.text.as_ptr(), k.text.len(), k.unshifted as u32, k.repeat as i32, buf.as_mut_ptr(), buf.len())
+        };
+        buf[..n].to_vec()
+    }
+
+    /// Bytes for a mouse event at `(x, y)` in cell units (`button` 0 = none, 1 left, 2 right, 3 middle, 4/5 wheel).
+    pub fn encode_mouse(&mut self, action: MouseAction, button: i32, mods: u16, (x, y): (f32, f32), any_pressed: bool) -> Vec<u8> {
+        let mut buf = [0u8; 64];
+        // SAFETY: `raw` is live and `buf` has the stated capacity.
+        let n = unsafe { st_vt_mouse(self.raw, action as i32, button, mods, x, y, any_pressed as i32, buf.as_mut_ptr(), buf.len()) };
+        buf[..n].to_vec()
+    }
+
+    /// Pasted text as the app expects it: bracketed when asked, control bytes neutralised.
+    pub fn encode_paste(&mut self, text: &str) -> Vec<u8> {
+        let mut data = text.as_bytes().to_vec();
+        let mut out = vec![0u8; data.len() + 32];
+        // SAFETY: `data` and `out` are valid for the stated lengths.
+        let n = unsafe { st_vt_paste(self.raw, data.as_mut_ptr(), data.len(), out.as_mut_ptr(), out.len()) };
+        out.truncate(n);
+        out
+    }
+
+    /// Sets the selection (`b` is unused except for `Range`); returns whether one is set.
+    pub fn select(&mut self, kind: Select, a: (u16, u16), b: (u16, u16)) -> bool {
+        // SAFETY: `raw` is live.
+        unsafe { st_vt_select(self.raw, kind as i32, a.0, a.1, b.0, b.1) != 0 }
+    }
+
+    pub fn selection_text(&mut self) -> Option<String> {
+        let mut buf = vec![0u8; 1 << 20];
+        // SAFETY: `raw` is live and `buf` has the stated capacity.
+        let n = unsafe { st_vt_selection_text(self.raw, buf.as_mut_ptr(), buf.len()) };
+        (n > 0).then(|| String::from_utf8_lossy(&buf[..n]).into_owned())
     }
 
     pub fn snapshot(&mut self) -> Option<Snapshot> {

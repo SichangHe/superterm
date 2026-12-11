@@ -31,7 +31,8 @@ superterm send TEXT   # type TEXT into the terminal (escapes: \n \r \t \e)
 ```
 
 Keys: `F6` swap focus terminal/editor, `Ctrl+W` close editor tab, `Ctrl+PageUp/Down` switch tabs,
-`Ctrl+Shift+V`/`Cmd+V` paste, mouse wheel scrolls terminal history. The editor pane is a read-only placeholder.
+`Ctrl+Shift+C/V` (Linux) / `Cmd+C/V` (mac) copy/paste. Drag selects (double/triple click: word/line), wheel scrolls history.
+Apps that enable mouse reporting get the mouse; hold Shift to select instead. The editor pane is a read-only placeholder.
 
 ## Test
 

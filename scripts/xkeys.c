@@ -1,5 +1,6 @@
 // Test helper: sends real X key events via XTEST. usage: xkeys ARG...
-// Also `wheel:N` (N clicks, negative = up, at (300,300)) and `resize:W,H` (resizes the app's top-level window; no WM needed).
+// Also `wheel:N[,X,Y]` (N clicks, negative = up, at (X,Y) default (300,300)) and `resize:W,H` (resizes the app's top-level window; no WM needed).
+// Mouse: `mv:X,Y` moves the pointer, `bd:N`/`bu:N` press/release button N (1 left, 2 middle, 3 right); a `shift+` prefix holds Shift.
 // ARG is `t:TEXT` (typed literally) or `[ctrl+|shift+|alt+]KEYSYM` (e.g. Return, F6, ctrl+s).
 #include <X11/Xlib.h>
 #include <X11/XKBlib.h>
@@ -33,9 +34,24 @@ int main(int argc, char** argv) {
       else if (!strncmp(a, "alt+", 4)) mods |= 4, a += 4;
       else break;
     }
-    if (!strncmp(a, "wheel:", 6)) {
-      int n = atoi(a + 6), b = n < 0 ? 4 : 5;
-      XTestFakeMotionEvent(d, 0, 300, 300, 0);
+    if (!strncmp(a, "mv:", 3)) {
+      int x, y;
+      sscanf(a + 3, "%d,%d", &x, &y);
+      XTestFakeMotionEvent(d, 0, x, y, 0);
+      XFlush(d);
+      usleep(30000);
+    } else if (!strncmp(a, "bd:", 3) || !strncmp(a, "bu:", 3)) {
+      KeyCode sh = XKeysymToKeycode(d, XK_Shift_L);
+      if (mods & 2) XTestFakeKeyEvent(d, sh, True, 0);
+      XTestFakeButtonEvent(d, atoi(a + 3), a[1] == 'd', 0);
+      if (mods & 2) XTestFakeKeyEvent(d, sh, False, 0);
+      XFlush(d);
+      usleep(30000);
+    } else if (!strncmp(a, "wheel:", 6)) {
+      int n, x = 300, y = 300;
+      sscanf(a + 6, "%d,%d,%d", &n, &x, &y);
+      int b = n < 0 ? 4 : 5;
+      XTestFakeMotionEvent(d, 0, x, y, 0);
       for (int k = abs(n); k--;) { XTestFakeButtonEvent(d, b, True, 0); XTestFakeButtonEvent(d, b, False, 0); }
       XFlush(d);
       usleep(30000);
