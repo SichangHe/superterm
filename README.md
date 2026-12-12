@@ -32,7 +32,10 @@ superterm send TEXT   # type TEXT into the terminal (escapes: \n \r \t \e)
 
 Keys: `F6` swap focus terminal/editor, `Ctrl+W` close editor tab, `Ctrl+PageUp/Down` switch tabs,
 `Ctrl+Shift+C/V` (Linux) / `Cmd+C/V` (mac) copy/paste. Drag selects (double/triple click: word/line), wheel scrolls history.
-Apps that enable mouse reporting get the mouse; hold Shift to select instead. The editor pane is a read-only placeholder.
+Apps that enable mouse reporting get the mouse; hold Shift to select instead. 
+Editor pane (non-modal): type to edit, arrows/Home/End/PageUp/PageDown (Shift selects, Ctrl word-wise), Ctrl+A/C/X/V,
+Ctrl+Z undo, Ctrl+Shift+Z / Ctrl+Y redo, Ctrl+S save, mouse click/drag/double/triple click, wheel. A dot on the tab marks unsaved
+changes; Ctrl+W on one asks for a second Ctrl+W to discard.
 
 ## Test
 

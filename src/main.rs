@@ -1,10 +1,12 @@
 //! Super term: a native terminal (libghostty-vt) with an editor pane summoned from the shell. UI: GPUI.
 mod ctl;
+mod editor;
 mod pty;
 mod term;
 mod vt;
 
 use ctl::Cmd;
+use editor::{Editor, KeyResult};
 use gpui::{prelude::*, *};
 use gpui_platform::application;
 use term::{Term, ACCENT};
@@ -33,13 +35,6 @@ fn main() {
     }
 }
 
-/// Placeholder editor pane: file tabs plus the top of the active file as plain text.
-struct Editor {
-    /// `(path, contents)` per tab.
-    tabs: Vec<(String, String)>,
-    active: usize,
-}
-
 /// Root view: terminal on the left, editor pane on the right once a file is opened.
 struct Root {
     term: Term,
@@ -50,37 +45,7 @@ struct Root {
 
 impl Root {
     fn open(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        let text = std::fs::read_to_string(path)?;
-        let name = path.to_string_lossy().into_owned();
-        match self.editor.tabs.iter().position(|t| t.0 == name) {
-            Some(i) => {
-                self.editor.tabs[i].1 = text;
-                self.editor.active = i;
-            }
-            None => {
-                self.editor.tabs.push((name, text));
-                self.editor.active = self.editor.tabs.len() - 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn editor_keys(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let m = ev.keystroke.modifiers;
-        let n = self.editor.tabs.len();
-        match ev.keystroke.key.as_str() {
-            "w" if m.control || m.platform => {
-                self.editor.tabs.remove(self.editor.active);
-                self.editor.active = self.editor.active.min(n.saturating_sub(2));
-                if n == 1 {
-                    self.term_focus.focus(window, cx);
-                }
-            }
-            "pageup" if m.control => self.editor.active = (self.editor.active + n - 1) % n,
-            "pagedown" if m.control => self.editor.active = (self.editor.active + 1) % n,
-            _ => return,
-        }
-        cx.notify();
+        self.editor.open(&path.to_string_lossy())
     }
 }
 
@@ -136,17 +101,19 @@ impl Render for Root {
         if !has_editor {
             return root;
         }
+        let body = self.editor.view(editor_focused, window);
         let ed = &self.editor;
-        let tabs = ed.tabs.iter().enumerate().map(|(i, (p, _))| {
-            let name = p.rsplit('/').next().unwrap_or(p).to_string();
+        let dirty_active = ed.tabs[ed.active].dirty();
+        let tabs = ed.tabs.iter().enumerate().map(|(i, t)| {
+            let name = t.path.rsplit('/').next().unwrap_or(&t.path);
             div()
                 .px_3()
                 .py_1()
                 .text_color(rgb(if i == ed.active { 0xf0f0f0 } else { 0xb0b0b0 }))
                 .bg(rgb(if i == ed.active { 0x3c3c3c } else { 0x2b2b2b }))
-                .child(name)
+                .child(format!("{name}{}", if t.dirty() { " \u{25cf}" } else { "" }))
         });
-        let body = ed.tabs[ed.active].1.lines().take(80).map(|l| div().h(px(18.)).child(l.to_string()));
+        let status = if ed.status.is_empty() && dirty_active { "modified".to_string() } else { ed.status.clone() };
         root.child(
             div()
                 .id("editor")
@@ -155,10 +122,27 @@ impl Render for Root {
                     if ev.keystroke.key == "f6" {
                         this.term_focus.focus(window, cx);
                     } else {
-                        this.editor_keys(ev, window, cx);
+                        match this.editor.key(ev, cx) {
+                            KeyResult::Emptied => this.term_focus.focus(window, cx),
+                            KeyResult::Ignored => return,
+                            KeyResult::Handled => {}
+                        }
                     }
+                    cx.notify();
                 }))
-                .on_click(cx.listener(|this, _, window, cx| this.editor_focus.focus(window, cx)))
+                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                    this.editor.scroll(ev);
+                    cx.notify();
+                }))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.editor_focus.focus(window, cx);
+                    this.editor.mouse_down(ev, window);
+                    cx.notify();
+                }))
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                    this.editor.mouse_move(ev, window);
+                    cx.notify();
+                }))
                 .flex_col()
                 .flex()
                 .w(size.width - term_w)
@@ -166,16 +150,14 @@ impl Render for Root {
                 .border_t_3()
                 .border_color(if editor_focused { rgb(ACCENT) } else { rgb(0x2b2b2b) })
                 .text_color(rgb(0xd4d4d4))
-                .child(div().flex().bg(rgb(0x2b2b2b)).children(tabs))
                 .child(
                     div()
-                        .flex_col()
                         .flex()
-                        .p_2()
-                        .font_family(term::FONT)
-                        .child("[placeholder editor: read-only text preview]")
-                        .children(body),
-                ),
+                        .bg(rgb(0x2b2b2b))
+                        .children(tabs)
+                        .child(div().px_3().py_1().text_color(rgb(0x9cdcfe)).child(status)),
+                )
+                .child(div().flex_1().child(body)),
         )
     }
 }
@@ -227,7 +209,7 @@ fn run() -> Result<(), String> {
                     .detach();
                     Root {
                         term: Term::new(pty, cx).expect("libghostty-vt init failed"),
-                        editor: Editor { tabs: vec![], active: 0 },
+                        editor: Editor::new(),
                         term_focus,
                         editor_focus: cx.focus_handle(),
                     }

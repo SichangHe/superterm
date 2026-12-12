@@ -9,6 +9,7 @@ cleanup() { kill "${app:-}" "${xvfb:-}" 2>/dev/null; tmux -L st kill-server 2>/d
 trap cleanup EXIT
 rc=0
 fail() { echo "FAIL: $*" >&2; rc=1; }
+check() { [ "$(cat "$1" 2>/dev/null)" = "$2" ] || fail "$3: want [$2] got [$(cat "$1" 2>/dev/null)]"; }
 shot() { import -window root "$work/$1.png"; }
 
 gcc -o "$work/xkeys" "$root/scripts/xkeys.c" -lX11 -lXtst || { echo "FAIL: build xkeys"; exit 1; }
@@ -42,10 +43,32 @@ keys F6; shot editor-focus; keys ctrl+w; shot after-close; keys F6; shot termina
 keys resize:900,500; sleep 1; "$bin" send 'echo cols=$(tput cols) lines=$(tput lines)\n'; sleep 0.7; shot resized
 
 # --- input: selection/clipboard, paste, mouse reporting, key encoding, vim, tmux ---
-keys F6 ctrl+w                       # close the last editor tab: full-width terminal
+
+# --- editor: edit, select, clipboard, undo/redo, save, scroll, mouse, discard confirm ---
+printf 'hello\nworld\n' > "$work/e.txt"; printf 'abcdefgh\n' > "$work/m.txt"; seq -f 'line %g of the big file' 1 300 > "$work/big.txt"
+"$bin" send "clear; superterm open $work/e.txt; superterm open $work/m.txt; superterm open $work/big.txt\n"; sleep 1.5
+keys F6 ctrl+End; shot ed-big-end
+keys Page_Up Page_Up Up; shot ed-big-scrolled
+keys wheel:-5,700,300; shot ed-big-wheel
+keys ctrl+w                                    # big.txt clean: closes without prompt
+keys ctrl+Prior                                # previous tab: e.txt
+keys ctrl+Home t:START Return shift+Down ctrl+c ctrl+End ctrl+v t:end
+shot ed-edited
+keys ctrl+z ctrl+z ctrl+y ctrl+s; shot ed-saved
+check "$work/e.txt" "$(printf 'START\nhello\nworld\nhello\n')" "editor edit/undo/redo/save"
+keys t:zz BackSpace shift+Left; shot ed-select
+keys ctrl+x ctrl+s
+check "$work/e.txt" "$(printf 'START\nhello\nworld\nhello\n')" "editor cut roundtrip"
+keys t:dirty; shot ed-dirty
+keys ctrl+w; shot ed-confirm-discard           # dirty: first Ctrl+W only warns
+keys ctrl+w                                    # second discards
+check "$work/e.txt" "$(printf 'START\nhello\nworld\nhello\n')" "discard leaves file untouched"
+# mouse: click between `c` and `d` (text starts x=497, cell ~8.4px, line 1 y=47 at 900x500) in m.txt, type, save
+keys "mv:523,47" bd:1 bu:1 t:_ ctrl+s; shot ed-click
+check "$work/m.txt" "abc_defgh" "editor click positions cursor"
+keys ctrl+w ctrl+w                             # close m.txt and a.txt: editor empty, back to terminal
 at() { echo "$((9 * $1 + 8)),$((3 + 19 * $2 + 9))"; }  # cell COL ROW -> pixel centre
 drag() { keys "mv:$(at $1 $2)" bd:1 "mv:$(at $3 $4)" bu:1; }
-check() { [ "$(cat "$1" 2>/dev/null)" = "$2" ] || fail "$3: want [$2] got [$(cat "$1" 2>/dev/null)]"; }
 send() { "$bin" send "$1"; sleep 0.5; }
 # `cap N FILE` captures N raw bytes the terminal sends the shell, shown as `cat -v`, into FILE.
 printf '%s\n' 'cap() { stty raw -echo; head -c "$1" | cat -v > "$2"; stty sane; }' > "$work/cap.sh"

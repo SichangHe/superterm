@@ -3,7 +3,7 @@
 (authored by agents unless marked 🧑)
 
 ## Shape
-- one GPUI window: `Root` view = terminal div | editor placeholder div (shown after first `open`)
+- one GPUI window: `Root` view = terminal div | editor div (shown after first `open`)
 - GPUI owns the main loop; blocking IO lives on threads that talk to `Root` over `smol` channels
   - pty reader thread (`term::spawn_reader`) -> bytes -> `Term::feed`
   - control socket thread (`ctl::listen`) -> `Cmd` -> `Root` (open tab / send to pty)
@@ -32,7 +32,17 @@
 - `src/ctl.rs`: unix socket, one line per connection
   - `open ABS_PATH`, `send ESCAPED_TEXT`
   - client side is the same binary (`superterm open FILE`), found via `$SUPERTERM_SOCK` in the shell env
-- `src/main.rs`: arg dispatch, `Root` view, placeholder editor (tabs + first 80 lines), focus cue = accent bar
+- `src/editor.rs`: the editor pane (non-modal; modal keys may layer on `Editor::key` later)
+  - `Buffer` = `Vec<Line>`, `Line { text, scale }`; `Pos { line, byte col }`; every edit goes through `Buffer::replace`
+  - `Tab`: cursor, selection anchor, undo/redo stacks of `Edit { at, removed, inserted }` (consecutive plain typing merges),
+    dirty = `undo.len() != saved_depth`, CRLF preserved on save, scroll offset in px
+  - keys: arrows/Home/End/PageUp/PageDown (+Shift select, Ctrl/Alt word, Ctrl+Home/End), Backspace/Delete, Enter (keeps indent),
+    Tab (spaces), Ctrl/Cmd+A/C/X/V/Z, Ctrl+Shift+Z / Ctrl+Y redo, Ctrl+S save; mouse click/drag/double (word)/triple (line), wheel
+  - Ctrl+W on a dirty tab warns; a second Ctrl+W discards. Re-`open` of a dirty file just switches to it
+  - paint: one `canvas`; visible `Row`s only, line numbers gutter, per-row `shape_line`, selection quads, cursor bar
+  - mixed sizes/images next: geometry already goes through `line_h`/`y_of`/`font_px` (per-line `scale`); per-span sizes need a span
+    list on `Line` (shape with several `TextRun`s), images need a line/block kind that reports its own height
+- `src/main.rs`: arg dispatch, `Root` view (tabs + status bar around the editor canvas), focus cue = accent bar
 
 ## Build
 - `scripts/build-vt.sh` pins ghostty commit + Zig version, outputs to git-ignored `data/vt`
@@ -41,5 +51,7 @@
 ## Gaps (prototype)
 - terminal: no drag autoscroll, no rectangle/shift-extend selection, selection is not shown while scrolled by wheel in
   mouse-reporting apps, full repaint per frame, color emoji render monochrome-ish
-- editor: placeholder only; real design pending (font sizes, layouts, images)
+- editor: no syntax highlight, search, soft wrap, horizontal scroll, tab-char rendering (tabs in files draw as a glyph), IME,
+  line-ending/encoding choice (UTF-8 only), cursor blink, external-change detection; `y_of` is O(lines) per call (fine for prototype);
+  whole-file text is cloned per visible row each frame; per-span font sizes and images not yet implemented (see editor notes)
 - one terminal per window; macOS path compiled by design only (untested)
