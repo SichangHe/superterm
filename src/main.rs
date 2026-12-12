@@ -1,6 +1,7 @@
 //! Super term: a native terminal (libghostty-vt) with an editor pane summoned from the shell. UI: GPUI.
 mod ctl;
 mod editor;
+mod layout;
 mod pty;
 mod term;
 mod vt;

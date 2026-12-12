@@ -7,6 +7,8 @@ description = "Terminal-first native app with an editor summoned from the shell.
 [dependencies]
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
+smallvec = "1"
 libc = "0.2"
 smol = "2"
 

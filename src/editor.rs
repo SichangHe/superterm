@@ -1,12 +1,38 @@
 //! Editor pane: line-based buffer with undo, selection, clipboard, scrolling and GPUI painting.
 //!
-//! Layout is per line: every `Line` carries a font-size `scale`, and all geometry goes through
-//! `Tab::line_h` / `Tab::y_of`, so mixed font sizes only need `scale` set by some source (markup,
-//! commands). Inline images would become another per-line (or per-span) item that reports its own
-//! height through the same functions; painting is one loop over visible rows (`Row`).
+//! Layout is per line: every `Line` carries a derived `layout::Style` (font scale, styled spans, image kind),
+//! and all geometry goes through `Tab::line_h` / `Tab::y_of`. `Tab::restyle` re-derives styles after each edit
+//! (Markdown for `.md`); painting is one loop over visible rows (`Row`) shaping each line with one `TextRun` per span.
+use crate::layout::{self, Face, Kind, Span, Style};
 use crate::term::FONT;
 use gpui::{canvas, fill, point, px, rgb, size, App, Bounds, ClipboardItem, ContentMask, Font, FontStyle, FontWeight, Hsla, IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent, Styled, TextRun, Window};
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
+
+#[cfg(target_os = "macos")]
+const PROSE_FONT: &str = "Helvetica Neue";
+#[cfg(not(target_os = "macos"))]
+const PROSE_FONT: &str = "DejaVu Sans";
+/// Inline images are fitted into this box (px) and padded vertically.
+const IMG_MAX: (f32, f32) = (640., 240.);
+const IMG_PAD: f32 = 6.;
+
+/// A decoded image ready to paint, with its natural size.
+#[derive(Clone)]
+pub struct Img {
+    data: Arc<gpui::RenderImage>,
+    w: f32,
+    h: f32,
+}
+
+fn load_image(path: &std::path::Path) -> Option<Img> {
+    let mut rgba = image::open(path).ok()?.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    for p in rgba.chunks_exact_mut(4) {
+        p.swap(0, 2); // GPUI wants BGRA
+    }
+    let frame = image::Frame::new(rgba);
+    Some(Img { data: Arc::new(gpui::RenderImage::new(smallvec::SmallVec::from_elem(frame, 1))), w: w as f32, h: h as f32 })
+}
 
 const BASE_PX: f32 = 14.0;
 const LINE_SCALE: f32 = 1.4;
@@ -24,11 +50,11 @@ pub struct Pos {
     pub col: usize,
 }
 
-/// One buffer line. `scale` multiplies the base font size (hook for mixed sizes).
+/// One buffer line: its text plus display `style` (font scale, spans, kind) derived by `layout`.
 #[derive(Clone, Debug)]
 pub struct Line {
     pub text: String,
-    pub scale: f32,
+    pub style: Style,
 }
 
 /// Text storage: lines without terminators.
@@ -47,7 +73,7 @@ fn end_of(at: Pos, text: &str) -> Pos {
 
 impl Buffer {
     pub fn from_text(text: &str) -> Buffer {
-        Buffer { lines: text.split('\n').map(|t| Line { text: t.to_string(), scale: 1.0 }).collect() }
+        Buffer { lines: text.split('\n').map(|t| Line { text: t.to_string(), style: Style::default() }).collect() }
     }
 
     pub fn text(&self) -> String {
@@ -73,12 +99,11 @@ impl Buffer {
         s
     }
 
-    /// Replaces `a..b` with `text`; returns the end of the inserted text. New lines inherit the scale of line `a`.
+    /// Replaces `a..b` with `text`; returns the end of the inserted text. New lines get default style until `Tab::restyle`.
     pub fn replace(&mut self, a: Pos, b: Pos, text: &str) -> Pos {
-        let scale = self.lines[a.line].scale;
         let tail = self.lines[b.line].text[b.col..].to_string();
         let mut joined = format!("{}{}{}", &self.lines[a.line].text[..a.col], text, tail);
-        let mut new: Vec<Line> = joined.split('\n').map(|t| Line { text: t.to_string(), scale }).collect();
+        let mut new: Vec<Line> = joined.split('\n').map(|t| Line { text: t.to_string(), style: Style::default() }).collect();
         joined.clear();
         self.lines.splice(a.line..=b.line, new.drain(..));
         end_of(a, text)
@@ -107,6 +132,9 @@ pub struct Tab {
     /// `undo.len()` at the last save/load, `None` once unreachable.
     saved_depth: Option<usize>,
     crlf: bool,
+    /// Markdown layout rules apply (by file extension).
+    rich: bool,
+    images: HashMap<String, Option<Img>>,
     /// Vertical scroll offset in px.
     scroll: f32,
 }
@@ -120,7 +148,10 @@ impl Tab {
         let raw = std::fs::read_to_string(path)?;
         let crlf = raw.contains("\r\n");
         let text = if crlf { raw.replace("\r\n", "\n") } else { raw };
-        Ok(Tab { path: path.into(), buf: Buffer::from_text(&text), cursor: Pos::default(), anchor: None, want: None, undo: vec![], redo: vec![], saved_depth: Some(0), crlf, scroll: 0. })
+        let rich = matches!(path.rsplit_once('.'), Some((_, "md" | "markdown")));
+        let mut t = Tab { path: path.into(), buf: Buffer::from_text(&text), cursor: Pos::default(), anchor: None, want: None, undo: vec![], redo: vec![], saved_depth: Some(0), crlf, rich, images: HashMap::new(), scroll: 0. };
+        t.restyle();
+        Ok(t)
     }
 
     pub fn dirty(&self) -> bool {
@@ -137,12 +168,50 @@ impl Tab {
         Ok(())
     }
 
+    /// Re-derives every line's display style from its text (called after any buffer change) and loads new images.
+    fn restyle(&mut self) {
+        if !self.rich {
+            return;
+        }
+        let styles = layout::markdown(self.buf.lines.iter().map(|l| l.text.as_str()));
+        let dir = std::path::Path::new(&self.path).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        for (l, st) in self.buf.lines.iter_mut().zip(styles) {
+            l.style = st;
+        }
+        for l in &mut self.buf.lines {
+            if let Kind::Image(p) = &l.style.kind {
+                let img = self.images.entry(p.clone()).or_insert_with(|| load_image(&dir.join(p)));
+                if img.is_none() {
+                    l.style.kind = Kind::Text; // unreadable image: stay a text line
+                }
+            }
+        }
+    }
+
+    /// The image drawn in place of `line`'s text: only for image lines the cursor is not on.
+    fn image_of(&self, line: usize) -> Option<&Img> {
+        let Kind::Image(p) = &self.buf.lines[line].style.kind else { return None };
+        if self.cursor.line == line {
+            return None;
+        }
+        self.images.get(p)?.as_ref()
+    }
+
+    /// Display size of an image fitted into `IMG_MAX`, never upscaled.
+    fn img_size(img: &Img) -> (f32, f32) {
+        let k = (IMG_MAX.0 / img.w).min(IMG_MAX.1 / img.h).min(1.);
+        (img.w * k, img.h * k)
+    }
+
     fn font_px(&self, line: usize) -> f32 {
-        BASE_PX * self.buf.lines[line].scale
+        BASE_PX * self.buf.lines[line].style.scale
     }
 
     fn line_h(&self, line: usize) -> f32 {
-        (self.font_px(line) * LINE_SCALE).round()
+        match self.image_of(line) {
+            Some(img) => Self::img_size(img).1 + 2. * IMG_PAD,
+            None => (self.font_px(line) * LINE_SCALE).round(),
+        }
     }
 
     fn y_of(&self, line: usize) -> f32 {
@@ -163,6 +232,7 @@ impl Tab {
     fn edit(&mut self, a: Pos, b: Pos, text: &str) {
         let removed = self.buf.slice(a, b);
         let end = self.buf.replace(a, b, text);
+        self.restyle();
         let plain = removed.is_empty() && text.chars().count() == 1 && !text.contains('\n') && !text.starts_with(' ');
         if !self.redo.is_empty() {
             self.redo.clear();
@@ -189,6 +259,7 @@ impl Tab {
         let Some(mut e) = e else { return };
         let (from, to) = if undo { (e.inserted.clone(), e.removed.clone()) } else { (e.removed.clone(), e.inserted.clone()) };
         self.buf.replace(e.at, end_of(e.at, &from), &to);
+        self.restyle();
         self.cursor = end_of(e.at, &to);
         self.anchor = None;
         self.want = None;
@@ -364,6 +435,33 @@ fn shape(text: &str, px_size: f32, color: Hsla, window: &Window) -> gpui::Shaped
     window.text_system().shape_line(text.to_string().into(), px(px_size), &[run], None)
 }
 
+/// Shapes a styled line: one `TextRun` per span (face, weight, color).
+fn shape_styled(text: &str, spans: &[Span], px_size: f32, window: &Window) -> gpui::ShapedLine {
+    let run = |len: usize, face: Face, bold: bool, color: Option<u32>| {
+        let mut f = font();
+        if face == Face::Prose {
+            f.family = PROSE_FONT.into();
+        }
+        if bold {
+            f.weight = FontWeight::BOLD;
+        }
+        TextRun { len, font: f, color: rgb(color.unwrap_or(FG)).into(), background_color: None, underline: None, strikethrough: None }
+    };
+    let mut runs = vec![];
+    let mut at = 0;
+    for s in spans {
+        if s.range.start > at {
+            runs.push(run(s.range.start - at, Face::Mono, false, None));
+        }
+        runs.push(run(s.range.len(), s.style.face, s.style.bold, s.style.color));
+        at = s.range.end;
+    }
+    if at < text.len() || runs.is_empty() {
+        runs.push(run(text.len() - at, Face::Mono, false, None));
+    }
+    window.text_system().shape_line(text.to_string().into(), px(px_size), &runs, None)
+}
+
 fn x_at(line: &gpui::ShapedLine, col: usize, text: &str) -> Pixels {
     if text.is_empty() { px(0.) } else { line.x_for_index(col.min(text.len())) }
 }
@@ -528,7 +626,8 @@ impl Editor {
         }
         let text = &t.buf.lines[line].text;
         let x = (f32::from(p.x - area.origin.x) - self.gutter_w(window)).max(0.);
-        let col = if text.is_empty() { 0 } else { shape(text, t.font_px(line), rgb(FG).into(), window).closest_index_for_x(px(x)) };
+        let l = &t.buf.lines[line];
+        let col = if text.is_empty() || t.image_of(line).is_some() { 0 } else { shape_styled(text, &l.style.spans, t.font_px(line), window).closest_index_for_x(px(x)) };
         Pos { line, col }
     }
 
@@ -585,7 +684,7 @@ impl Editor {
         for (i, l) in t.buf.lines.iter().enumerate() {
             let h = t.line_h(i);
             if y + h > scroll && y < limit {
-                rows.push((i, y - scroll, h, BASE_PX * l.scale, l.text.clone()));
+                rows.push((i, y - scroll, h, BASE_PX * l.style.scale, l.text.clone(), l.style.spans.clone(), t.image_of(i).cloned()));
             }
             y += h;
         }
@@ -597,9 +696,9 @@ impl Editor {
                 area.set(bounds);
                 window.paint_quad(fill(bounds, rgb(BG)));
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    for (i, ry, h, fpx, text) in &rows {
+                    for (i, ry, h, fpx, text, spans, img) in &rows {
                         let origin = bounds.origin + point(px(gutter), px(*ry));
-                        let shaped = shape(text, *fpx, rgb(FG).into(), window);
+                        let shaped = shape_styled(text, spans, *fpx, window);
                         if let Some((a, b)) = sel.filter(|(a, b)| (a.line..=b.line).contains(i)) {
                             let c0 = if *i == a.line { a.col } else { 0 };
                             let c1 = if *i == b.line { b.col } else { text.len() };
@@ -612,10 +711,14 @@ impl Editor {
                         }
                         let num = shape(&(i + 1).to_string(), BASE_PX, rgb(DIM).into(), window);
                         let _ = num.paint(bounds.origin + point(px(gutter - GUTTER_PAD) - num.width(), px(*ry)), px(*h), gpui::TextAlign::Left, None, window, cx);
-                        if !text.is_empty() {
+                        if let Some(img) = img {
+                            let (w, ih) = Tab::img_size(img);
+                            let ib = Bounds::new(origin + point(px(0.), px(IMG_PAD)), size(px(w), px(ih)));
+                            let _ = window.paint_image(ib, ib, Default::default(), img.data.clone(), 0, false);
+                        } else if !text.is_empty() {
                             let _ = shaped.paint(origin, px(*h), gpui::TextAlign::Left, None, window, cx);
                         }
-                        if cursor.line == *i {
+                        if cursor.line == *i && img.is_none() {
                             let x = x_at(&shaped, cursor.col, text);
                             let color = if focused { rgb(0xffffff) } else { rgb(DIM) };
                             window.paint_quad(fill(Bounds::new(origin + point(x, px(0.)), size(px(2.), px(*h))), color));

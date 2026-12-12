@@ -33,15 +33,19 @@
   - `open ABS_PATH`, `send ESCAPED_TEXT`
   - client side is the same binary (`superterm open FILE`), found via `$SUPERTERM_SOCK` in the shell env
 - `src/editor.rs`: the editor pane (non-modal; modal keys may layer on `Editor::key` later)
-  - `Buffer` = `Vec<Line>`, `Line { text, scale }`; `Pos { line, byte col }`; every edit goes through `Buffer::replace`
+  - `Buffer` = `Vec<Line>`, `Line { text, style }` (`style` = derived `layout::Style { scale, spans, kind }`); `Pos { line, byte col }`; every edit goes through `Buffer::replace`
   - `Tab`: cursor, selection anchor, undo/redo stacks of `Edit { at, removed, inserted }` (consecutive plain typing merges),
     dirty = `undo.len() != saved_depth`, CRLF preserved on save, scroll offset in px
   - keys: arrows/Home/End/PageUp/PageDown (+Shift select, Ctrl/Alt word, Ctrl+Home/End), Backspace/Delete, Enter (keeps indent),
     Tab (spaces), Ctrl/Cmd+A/C/X/V/Z, Ctrl+Shift+Z / Ctrl+Y redo, Ctrl+S save; mouse click/drag/double (word)/triple (line), wheel
   - Ctrl+W on a dirty tab warns; a second Ctrl+W discards. Re-`open` of a dirty file just switches to it
   - paint: one `canvas`; visible `Row`s only, line numbers gutter, per-row `shape_line`, selection quads, cursor bar
-  - mixed sizes/images next: geometry already goes through `line_h`/`y_of`/`font_px` (per-line `scale`); per-span sizes need a span
-    list on `Line` (shape with several `TextRun`s), images need a line/block kind that reports its own height
+  - rich layout: `src/layout.rs` holds pure rules `lines -> Vec<Style>` (only `markdown` so far); `Tab::restyle` re-runs the rule after every
+    edit/undo/load (`.md`/`.markdown` files), so text stays the plain file content and fully editable. Add a layout = add a rule + a trigger in `restyle`
+  - `Style`: `scale` (heading sizes 2.0..1.0), `spans` (byte ranges tiling the line: face Mono/Prose, bold, color; shaped as several `TextRun`s),
+    `kind` (`Text` or `Image(path)`). Markdown rules: `#`..`######` headings, fenced code and inline `code` mono, prose proportional face, `![alt](path)` alone on a line = image
+  - image lines: drawn instead of text (fitted into 640x240, never upscaled, relative to the file dir, decoded once into `Tab::images`) unless the cursor is on the line, where the raw
+    markdown shows for editing. `line_h` reports the image height, so scroll/hit-test/`y_of` need no special cases
 - `src/main.rs`: arg dispatch, `Root` view (tabs + status bar around the editor canvas), focus cue = accent bar
 
 ## Build
@@ -53,5 +57,7 @@
   mouse-reporting apps, full repaint per frame, color emoji render monochrome-ish
 - editor: no syntax highlight, search, soft wrap, horizontal scroll, tab-char rendering (tabs in files draw as a glyph), IME,
   line-ending/encoding choice (UTF-8 only), cursor blink, external-change detection; `y_of` is O(lines) per call (fine for prototype);
-  whole-file text is cloned per visible row each frame; per-span font sizes and images not yet implemented (see editor notes)
+  whole-file text is cloned per visible row each frame
+- rich layout: no per-span sizes (only per-line scale), no inline emphasis/links/lists/tables, images only as whole lines (no side-by-side/wrapping), no selection tint over images,
+  cursor movement across an image line changes line heights (scroll can shift), restyle is O(lines) per edit, prose font is `DejaVu Sans` / `Helvetica Neue` hardcoded
 - one terminal per window; macOS path compiled by design only (untested)

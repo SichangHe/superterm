@@ -67,6 +67,23 @@ check "$work/e.txt" "$(printf 'START\nhello\nworld\nhello\n')" "discard leaves f
 keys "mv:523,47" bd:1 bu:1 t:_ ctrl+s; shot ed-click
 check "$work/m.txt" "abc_defgh" "editor click positions cursor"
 keys ctrl+w ctrl+w                             # close m.txt and a.txt: editor empty, back to terminal
+
+# --- rich layout: Markdown headings, inline code, inline image (hidden while the cursor is on its line), still editable ---
+python3 - "$work/pic.png" <<'PY'
+import sys, zlib, struct
+w, h = 320, 160
+raw = b''.join(b'\0' + b''.join(bytes((x * 255 // w, y * 255 // h, 160)) for x in range(w)) for y in range(h))
+def ch(t, d): c = struct.pack('>I', len(d)) + t + d; return c + struct.pack('>I', zlib.crc32(t + d))
+open(sys.argv[1], 'wb').write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + ch(b'IDAT', zlib.compress(raw)) + ch(b'IEND', b''))
+PY
+printf '# Big Title\n\n## Section\n\nProse with `mono code` inside.\n\n![pic](pic.png)\n\nafter image\n' > "$work/r.md"
+"$bin" send "clear; superterm open $work/r.md\n"; sleep 1.5
+keys F6 ctrl+Home; shot md-top               # cursor on heading line
+keys Down Down Down Down Down Down; shot md-image-raw     # cursor on the image line: raw markdown shown
+keys Down; shot md-image-shown               # cursor moved off: image drawn
+keys ctrl+Home t:X ctrl+s
+check "$work/r.md" "$(printf 'X# Big Title\n\n## Section\n\nProse with `mono code` inside.\n\n![pic](pic.png)\n\nafter image\n')" "markdown stays editable and saves plain text"
+keys ctrl+w
 at() { echo "$((9 * $1 + 8)),$((3 + 19 * $2 + 9))"; }  # cell COL ROW -> pixel centre
 drag() { keys "mv:$(at $1 $2)" bd:1 "mv:$(at $3 $4)" bu:1; }
 send() { "$bin" send "$1"; sleep 0.5; }

@@ -4622,7 +4622,9 @@ dependencies = [
  "cc",
  "gpui",
  "gpui_platform",
+ "image",
  "libc",
+ "smallvec",
  "smol",
 ]
 
