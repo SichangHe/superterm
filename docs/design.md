@@ -48,6 +48,32 @@
     markdown shows for editing. `line_h` reports the image height, so scroll/hit-test/`y_of` need no special cases
 - `src/main.rs`: arg dispatch, `Root` view (tabs + status bar around the editor canvas), focus cue = accent bar
 
+## tmux, ssh, Neovim (macOS first)
+Decision: no built-in multiplexer for now. The terminal's job is to be a faithful host for real `ssh`, real `tmux` and Neovim; the
+workflow in the maintainer's configs (tmux prefix `C-a`, `h/j/k/l` pane moves, `v`/`b` splits, `mouse on`, `set-clipboard on`,
+`allow-passthrough on`, `escape-time 0`, kitty `macos_option_as_alt`, `Cmd+Left/Right` = line start/end, `Cmd+T` tabs) keeps working unchanged.
+Rationale:
+- tmux is what survives ssh disconnects and is what the maintainer already uses on remotes; a built-in multiplexer would only cover
+  local panes, duplicate it, and diverge from the muscle memory. Built-in panes/tabs cost a layout tree, per-pane pty/vt, focus and
+  resize logic, so they are deferred until the real-tmux path is solid and a concrete gap appears (local tabs like kitty `Cmd+T`, and
+  scrollback search, are the likely first ones)
+- if panes are added later, `superterm open` must keep working from any of them: `SUPERTERM_SOCK` is per-window, not per-pane, so it already would
+- what had to be made right instead (all covered by `scripts/playtest.sh`):
+  - key encoding for `C-a` prefix, Alt-as-Meta (`ESC b`), app cursor mode, kitty keyboard, bracketed paste (existing)
+  - mouse reporting for tmux `mouse on` and vim/nvim (existing); Shift bypasses to local selection
+  - OSC 52 clipboard write (`src/term.rs` `Osc52`): scanned from the pty stream across chunk boundaries, base64 decoded into the system clipboard.
+    tmux `set-clipboard on` emits it, also through ssh. Clipboard read (`?`) is deliberately ignored so remote programs cannot read the clipboard
+  - `TERM=xterm-256color` + `COLORTERM=truecolor` locally. Over ssh `COLORTERM` is not forwarded, so tmux started remotely would drop to 256 colors:
+    add `set -as terminal-features ',xterm-256color:RGB'` to tmux.conf (tested; the maintainer's tmux.conf lacks it). Neovim inside tmux then
+    gets truecolor given `termguicolors` (LazyVim sets it)
+  - `superterm open FILE` inside a tmux started before the window existed (stale/missing `SUPERTERM_SOCK`): `ctl::find_sock` falls back to the newest
+    live `superterm-*.sock` in `$XDG_RUNTIME_DIR`/tmp. Better long-term: `set -ga update-environment SUPERTERM_SOCK` in tmux.conf
+  - `superterm open FILE` over ssh: forward the control socket with `ssh -R /remote/path.sock:$SUPERTERM_SOCK host` (needs `StreamLocalBindUnlink yes` on the
+    server) and set `SUPERTERM_SOCK` remotely. Tested with a throwaway sshd. Limitation: paths are sent as-is, so the editor opens the *local* file
+    of that path, not the remote one
+- Neovim is not installed in the test environment; vim stands in for it in the playtest (same mouse/keyboard protocols).
+  The maintainer's kitty-scrollback.nvim relies on kitty remote control and has no equivalent here yet
+
 ## Build
 - `scripts/build-vt.sh` pins ghostty commit + Zig version, outputs to git-ignored `data/vt`
 - `build.rs` compiles the shim, links `libghostty-vt`, embeds rpath to `data/vt/lib`
@@ -60,4 +86,7 @@
   whole-file text is cloned per visible row each frame
 - rich layout: no per-span sizes (only per-line scale), no inline emphasis/links/lists/tables, images only as whole lines (no side-by-side/wrapping), no selection tint over images,
   cursor movement across an image line changes line heights (scroll can shift), restyle is O(lines) per edit, prose font is `DejaVu Sans` / `Helvetica Neue` hardcoded
+- remote editing: `open` over ssh needs the local-path caveat above fixed (an OSC-based remote file protocol, with save-back, is the likely design;
+  tmux `allow-passthrough on` would carry it); remote hosts also need a `superterm` client binary
+- no built-in tabs/panes, no scrollback search/pager (kitty-scrollback.nvim replacement), no XTGETTCAP, OSC 52 only `c` payload text (no primary/cut-buffer split)
 - one terminal per window; macOS path compiled by design only (untested)

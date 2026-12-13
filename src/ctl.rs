@@ -67,10 +67,32 @@ pub fn listen(path: &Path) -> std::io::Result<smol::channel::Receiver<Cmd>> {
     Ok(rx)
 }
 
-/// Sends one command line to the app named by `SUPERTERM_SOCK`.
+/// Control socket to talk to: `$SUPERTERM_SOCK` if it answers, else the newest live
+/// `superterm-*.sock` in the runtime dir (an old tmux server's panes carry a stale or no variable).
+fn find_sock() -> Result<UnixStream, String> {
+    if let Ok(p) = std::env::var("SUPERTERM_SOCK") {
+        if let Ok(s) = UnixStream::connect(&p) {
+            return Ok(s);
+        }
+    }
+    let dir = sock_path().parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut socks: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("superterm-") && e.file_name().to_string_lossy().ends_with(".sock"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    socks.sort();
+    socks
+        .iter()
+        .rev()
+        .find_map(|(_, p)| UnixStream::connect(p).ok())
+        .ok_or_else(|| "no running superterm found (SUPERTERM_SOCK unset or stale; over ssh forward it with `ssh -R`)".into())
+}
+
+/// Sends one command line to the app.
 pub fn client(line: &str) -> Result<(), String> {
-    let sock = std::env::var("SUPERTERM_SOCK")
-        .map_err(|_| "SUPERTERM_SOCK unset: not inside a superterm")?;
-    let mut s = UnixStream::connect(&sock).map_err(|e| format!("{sock}: {e}"))?;
+    let mut s = find_sock()?;
     writeln!(s, "{line}").map_err(|e| e.to_string())
 }

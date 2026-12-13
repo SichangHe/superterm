@@ -17,7 +17,70 @@ const SELECTION_BG: u32 = 0x264f78;
 /// Height of the pane's top border; the grid starts below it.
 pub const PANE_BORDER_PX: f32 = 3.0;
 
+/// Finds OSC 52 clipboard writes (`ESC ] 52 ; SEL ; BASE64 BEL|ST`) in the pty stream, across chunks.
+/// Reads (`?`) are ignored on purpose: remote programs must not read the local clipboard.
+#[derive(Default)]
+pub struct Osc52 {
+    buf: Vec<u8>,
+}
+
+fn b64(s: &[u8]) -> Option<Vec<u8>> {
+    let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+    for &c in s.iter().filter(|c| **c != b'=' && !c.is_ascii_whitespace()) {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+impl Osc52 {
+    pub fn scan(&mut self, bytes: &[u8]) -> Vec<String> {
+        const START: &[u8] = b"\x1b]52;";
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        loop {
+            let Some(i) = self.buf.windows(START.len()).position(|w| w == START) else {
+                // keep a possible partial prefix
+                let keep = self.buf.len().min(START.len() - 1);
+                self.buf.drain(..self.buf.len() - keep);
+                return out;
+            };
+            let body = &self.buf[i + START.len()..];
+            let Some(end) = body.iter().position(|&c| c == 7 || c == 0x1b) else {
+                if body.len() > 4 << 20 {
+                    self.buf.clear();
+                } else {
+                    self.buf.drain(..i);
+                }
+                return out;
+            };
+            if let Some(data) = body[..end].iter().position(|&c| c == b';').map(|p| &body[p + 1..end]) {
+                if data != b"?" {
+                    if let Some(t) = b64(data).and_then(|d| String::from_utf8(d).ok()) {
+                        out.push(t);
+                    }
+                }
+            }
+            let cut = i + START.len() + end;
+            self.buf.drain(..cut);
+        }
+    }
+}
+
 pub struct Term {
+    osc52: Osc52,
     vt: Vt,
     pty: Pty,
     /// Cell width in px.
@@ -100,7 +163,7 @@ impl Term {
         let ts = cx.text_system();
         let id = ts.resolve_font(&font(false, false));
         let cell_w = ts.advance(id, px(FONT_PX), 'm').ok()?.width;
-        Some(Term { vt: Vt::new(80, 24)?, pty, cell_w, sel_anchor: None, reported: None, scroll_rem: 0. })
+        Some(Term { osc52: Osc52::default(), vt: Vt::new(80, 24)?, pty, cell_w, sel_anchor: None, reported: None, scroll_rem: 0. })
     }
 
     pub fn cell_h(&self, _window: &Window) -> Pixels {
@@ -112,10 +175,12 @@ impl Term {
     }
 
     /// Feeds pty output to the emulator and writes its query replies back.
-    pub fn feed(&mut self, bytes: &[u8]) {
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
+        let clips = self.osc52.scan(bytes);
         self.vt.write(bytes);
         let reply = self.vt.take_reply();
         self.pty.write(&reply);
+        clips
     }
 
     pub fn key_down(&mut self, ks: &Keystroke, repeat: bool, cx: &mut Context<crate::Root>) {

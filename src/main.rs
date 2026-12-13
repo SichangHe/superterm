@@ -201,7 +201,9 @@ fn run() -> Result<(), String> {
                     cx.spawn(async move |this: WeakEntity<Root>, cx| {
                         while let Ok(bytes) = out_rx.recv().await {
                             let _ = this.update(cx, |this, cx| {
-                                this.term.feed(&bytes);
+                                for t in this.term.feed(&bytes) {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(t));
+                                }
                                 cx.notify();
                             });
                         }

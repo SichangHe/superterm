@@ -5,7 +5,7 @@
 set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d /tmp/playtest.XXX)
-cleanup() { kill "${app:-}" "${xvfb:-}" 2>/dev/null; tmux -L st kill-server 2>/dev/null; }
+cleanup() { kill "${app:-}" "${xvfb:-}" 2>/dev/null; tmux -L st kill-server 2>/dev/null; tmux -L st2 kill-server 2>/dev/null; }
 trap cleanup EXIT
 rc=0
 fail() { echo "FAIL: $*" >&2; rc=1; }
@@ -142,5 +142,88 @@ check "$work/tmux1.txt" "%0" "tmux click left pane"
 check "$work/tmux2.txt" "%1" "tmux click right pane"
 send 'seq 1 200\n'; keys wheel:-10,700,300; shot tmux-wheel
 send 'q'; send 'tmux -L st kill-server\n'
+
+# --- ssh + tmux with the maintainer's tmux.conf semantics (prefix C-a, hjkl navigate, v/b split, mouse, clipboard) ---
+cat > "$work/mytmux.conf" <<'EOF'
+unbind C-b
+set -g prefix C-a
+bind C-a send-prefix
+bind h select-pane -L
+bind j select-pane -D
+bind k select-pane -U
+bind l select-pane -R
+bind-key v split-window -h
+bind-key b split-window
+set -s escape-time 0
+set -g mouse on
+set -g default-terminal "xterm-256color"
+set -s set-clipboard on
+set -g allow-passthrough on
+set-option -g pane-active-border-style fg=red
+EOF
+send 'clear\n'
+# OSC 52 write -> app clipboard (paste proves it); read request (?) must not leak the clipboard
+send 'printf "\\e]52;c;%s\\a" $(printf osc52-ok | base64); sleep 0.3; cat > '"$work"'/osc1.txt\n'; keys ctrl+shift+v Return ctrl+d
+check "$work/osc1.txt" "osc52-ok" "OSC 52 clipboard write"
+send 'stty raw -echo; printf "\\e]52;c;?\\a"; timeout 1 head -c 4 | cat -v > '"$work"'/osc2.txt; stty sane; printf done\n'
+sleep 1.5
+check "$work/osc2.txt" "" "OSC 52 read query gets no reply"
+# tmux (user conf) local
+send 'clear; tmux -L st -f '"$work"'/mytmux.conf new -s st\n'; sleep 1
+keys ctrl+a t:v; sleep 0.4
+send 'echo $TMUX_PANE > '"$work"'/t1.txt\n'
+keys ctrl+a t:h; send 'echo $TMUX_PANE > '"$work"'/t2.txt\n'
+keys ctrl+a t:l; send 'echo $TMUX_PANE > '"$work"'/t3.txt\n'
+keys ctrl+a t:b; sleep 0.4; shot tmux-myconf-splits
+check "$work/t1.txt" "%1" "tmux prefix C-a v splits and focuses new pane"
+check "$work/t2.txt" "%0" "tmux C-a h moves left"
+check "$work/t3.txt" "%1" "tmux C-a l moves right"
+# tmux -> OSC 52 to superterm (set-clipboard on)
+send 'tmux set-buffer -w tmux-clip; cat > '"$work"'/osc3.txt\n'; keys ctrl+shift+v Return ctrl+d
+check "$work/osc3.txt" "tmux-clip" "tmux set-clipboard -> OSC 52 -> app clipboard"
+# `superterm open` from inside tmux started without the env var (stale/missing SUPERTERM_SOCK)
+printf 'from tmux\n' > "$work/tm.txt"
+send 'env -u SUPERTERM_SOCK '"$bin"' open '"$work"'/tm.txt\n'; sleep 1; shot tmux-open-editor
+tmux -L st kill-server 2>/dev/null; sleep 0.5; send 'clear\n'
+
+# ssh to a private throwaway sshd on 127.0.0.1 (no real accounts/keys touched)
+sd=$work/sshd; mkdir -p "$sd"
+ssh-keygen -q -t ed25519 -N "" -f "$sd/hk"; ssh-keygen -q -t ed25519 -N "" -f "$sd/ck"; cp "$sd/ck.pub" "$sd/auth"
+printf 'Port 2298\nListenAddress 127.0.0.1\nHostKey %s/hk\nAuthorizedKeysFile %s/auth\nPidFile %s/pid\nUsePAM no\nPasswordAuthentication no\nStrictModes no\nAllowStreamLocalForwarding yes\nStreamLocalBindUnlink yes\n' "$sd" "$sd" "$sd" > "$sd/sshd.conf"
+if /usr/sbin/sshd -f "$sd/sshd.conf" -E "$sd/log" 2>/dev/null; then
+  trap 'kill $(cat "$sd/pid") 2>/dev/null; cleanup' EXIT
+  sleep 1
+  S="ssh -tt -p 2298 -i $sd/ck -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -R $work/remote.sock:$sock 127.0.0.1"
+  send "clear; $S\n"; sleep 2
+  send ". $work/cap.sh; echo \$TERM \${COLORTERM:-none} > $work/s1.txt; PS1='ssh\$ '; clear\n"
+  check "$work/s1.txt" "xterm-256color none" "ssh gets TERM, COLORTERM not forwarded"
+  # remote `superterm open` through the forwarded socket
+  printf 'from ssh\n' > "$work/sh.txt"
+  send "LD_LIBRARY_PATH=$LD_LIBRARY_PATH SUPERTERM_SOCK=$work/remote.sock $bin open $work/sh.txt\n"; sleep 1; shot ssh-open-editor
+  keys F6 ctrl+w F6
+  # key encodings over ssh
+  send 'printf "\\e[?1h"; cap 3 '"$work"'/sk1.txt; printf "\\e[?1l"\n'; sleep 2; keys Up
+  check "$work/sk1.txt" '^[OA' "ssh: app cursor Up"
+  send 'cap 2 '"$work"'/sk2.txt\n'; sleep 2; keys alt+b
+  check "$work/sk2.txt" '^[b' "ssh: alt+b"
+  # tmux inside ssh: true color must survive without COLORTERM (terminal-features RGB, see design.md)
+  printf 'set -as terminal-features ",xterm-256color:RGB"\n' >> "$work/mytmux.conf"
+  send "tmux -L st2 -f $work/mytmux.conf new -s s2\n"; sleep 1.2
+  send "tmux display -p '#{client_termfeatures}' > $work/feat.txt\n"
+  grep -q RGB "$work/feat.txt" || fail "tmux over ssh lacks RGB: $(cat "$work/feat.txt")"
+  send 'printf "\\e[48;2;255;128;0m  truecolor-in-tmux-over-ssh  \\e[0m\\n"\n'; shot ssh-tmux-truecolor
+  keys ctrl+a t:v; sleep 0.4
+  send 'tmux set-buffer -w ssh-tmux-clip; cat > '"$work"'/osc4.txt\n'; keys ctrl+shift+v Return ctrl+d
+  check "$work/osc4.txt" "ssh-tmux-clip" "OSC 52 through tmux over ssh"
+  # vim (stands in for nvim) with mouse inside tmux over ssh
+  seq -f 'line %g abcdefghijklmnop' 1 40 > "$work/v2.txt"
+  send "vim -u NONE -N -c 'set mouse=a ttymouse=sgr' $work/v2.txt\n"; sleep 1
+  keys "mv:$(at 60 4)" bd:1 bu:1
+  send ":call writefile([line('.').','.col('.')], '$work/vim2.txt')\n"; sleep 0.5; shot ssh-tmux-vim
+  [ -s "$work/vim2.txt" ] || fail "vim over ssh+tmux: mouse click not delivered"
+  send ':qa!\n'; tmux -L st2 kill-server 2>/dev/null; sleep 0.5; send 'exit\n'
+else
+  echo "SKIP: cannot start a user sshd (no /usr/sbin/sshd); ssh cases not run" >&2
+fi
 echo "screenshots: $work"
 exit $rc
