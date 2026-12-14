@@ -33,9 +33,12 @@ superterm send TEXT   # type TEXT into the terminal (escapes: \n \r \t \e)
 Keys: `F6` swap focus terminal/editor, `Ctrl+W` close editor tab, `Ctrl+PageUp/Down` switch tabs,
 `Ctrl+Shift+C/V` (Linux) / `Cmd+C/V` (mac) copy/paste. Drag selects (double/triple click: word/line), wheel scrolls history.
 Apps that enable mouse reporting get the mouse; hold Shift to select instead. 
-Editor pane (non-modal): type to edit, arrows/Home/End/PageUp/PageDown (Shift selects, Ctrl word-wise), Ctrl+A/C/X/V,
-Ctrl+Z undo, Ctrl+Shift+Z / Ctrl+Y redo, Ctrl+S save, mouse click/drag/double/triple click, wheel. A dot on the tab marks unsaved
-changes; Ctrl+W on one asks for a second Ctrl+W to discard.
+Editor pane: modal, like the maintainer's LazyVim (`F7` toggles modal/plain editing, `SUPERTERM_VIM=0` starts plain).
+Normal/insert/visual (char, line) modes, counts, operators (`d c y > < gu gU g~ gc`) with motions and text objects, `.`, `u`/`Ctrl+R`,
+`/` search, `:w :q :wq :x :q! :%s/a/b/g :N`, yank/delete/paste through the system clipboard (`clipboard=unnamed`), `jk`/`kj` leave insert,
+relative line numbers, block/bar cursor. `Ctrl+S` saves, `Ctrl+W` closes the tab, `Ctrl+PageUp/Down` switch tabs, mouse and wheel work.
+Plain mode (`F7`): type to edit, arrows/Home/End/PageUp/PageDown (Shift selects, Ctrl word-wise), Ctrl+A/C/X/V, Ctrl+Z undo,
+Ctrl+Shift+Z / Ctrl+Y redo. A dot on the tab marks unsaved changes. Covered keys and gaps: [docs/design.md](docs/design.md).
 
 ## tmux, ssh, Neovim
 

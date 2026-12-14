@@ -8,6 +8,9 @@ use crate::term::FONT;
 use gpui::{canvas, fill, point, px, rgb, size, App, Bounds, ClipboardItem, ContentMask, Font, FontStyle, FontWeight, Hsla, IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent, Styled, TextRun, Window};
 use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
 
+mod vim;
+use vim::{Act, Mode, Vim};
+
 #[cfg(target_os = "macos")]
 const PROSE_FONT: &str = "Helvetica Neue";
 #[cfg(not(target_os = "macos"))]
@@ -116,6 +119,8 @@ struct Edit {
     inserted: String,
     /// Further plain typing may be merged into this entry.
     mergeable: bool,
+    /// Vim undo unit: `u` reverts every entry of the newest group.
+    group: u64,
 }
 
 /// One open file.
@@ -137,6 +142,13 @@ pub struct Tab {
     images: HashMap<String, Option<Img>>,
     /// Vertical scroll offset in px.
     scroll: f32,
+    vim: Vim,
+    /// The file ends with a newline that is not in the buffer (modal editing).
+    eol: bool,
+    /// Current undo group (bumped per normal-mode command in modal editing).
+    group: u64,
+    /// Height of the painted text area in px, refreshed before each key.
+    view_h: f32,
 }
 
 fn is_word(c: char) -> bool {
@@ -144,12 +156,17 @@ fn is_word(c: char) -> bool {
 }
 
 impl Tab {
-    pub fn open(path: &str) -> std::io::Result<Tab> {
+    /// `modal`: Vim semantics, where the final newline is not an extra empty line (restored on save).
+    pub fn open_with(path: &str, modal: bool) -> std::io::Result<Tab> {
         let raw = std::fs::read_to_string(path)?;
         let crlf = raw.contains("\r\n");
-        let text = if crlf { raw.replace("\r\n", "\n") } else { raw };
+        let mut text = if crlf { raw.replace("\r\n", "\n") } else { raw };
+        let eol = modal && text.len() > 1 && text.ends_with('\n');
+        if eol {
+            text.pop();
+        }
         let rich = matches!(path.rsplit_once('.'), Some((_, "md" | "markdown")));
-        let mut t = Tab { path: path.into(), buf: Buffer::from_text(&text), cursor: Pos::default(), anchor: None, want: None, undo: vec![], redo: vec![], saved_depth: Some(0), crlf, rich, images: HashMap::new(), scroll: 0. };
+        let mut t = Tab { path: path.into(), buf: Buffer::from_text(&text), cursor: Pos::default(), anchor: None, want: None, undo: vec![], redo: vec![], saved_depth: Some(0), crlf, rich, images: HashMap::new(), scroll: 0., vim: Vim::new(modal), group: 0, view_h: 0., eol };
         t.restyle();
         Ok(t)
     }
@@ -159,7 +176,10 @@ impl Tab {
     }
 
     pub fn save(&mut self) -> std::io::Result<()> {
-        let text = self.buf.text();
+        let mut text = self.buf.text();
+        if self.eol {
+            text.push('\n');
+        }
         std::fs::write(&self.path, if self.crlf { text.replace('\n', "\r\n") } else { text })?;
         self.saved_depth = Some(self.undo.len());
         if let Some(e) = self.undo.last_mut() {
@@ -223,6 +243,9 @@ impl Tab {
     }
 
     fn selection(&self) -> Option<(Pos, Pos)> {
+        if self.vim.on {
+            return self.vim_selection();
+        }
         let a = self.anchor.filter(|a| *a != self.cursor)?;
         Some((a.min(self.cursor), a.max(self.cursor)))
     }
@@ -233,6 +256,7 @@ impl Tab {
         let removed = self.buf.slice(a, b);
         let end = self.buf.replace(a, b, text);
         self.restyle();
+        self.vim.changed = true;
         let plain = removed.is_empty() && text.chars().count() == 1 && !text.contains('\n') && !text.starts_with(' ');
         if !self.redo.is_empty() {
             self.redo.clear();
@@ -241,8 +265,8 @@ impl Tab {
             }
         }
         match self.undo.last_mut() {
-            Some(l) if plain && l.mergeable && l.removed.is_empty() && end_of(l.at, &l.inserted) == a => l.inserted.push_str(text),
-            _ => self.undo.push(Edit { at: a, removed, inserted: text.to_string(), mergeable: plain }),
+            Some(l) if plain && l.mergeable && l.group == self.group && l.removed.is_empty() && end_of(l.at, &l.inserted) == a => l.inserted.push_str(text),
+            _ => self.undo.push(Edit { at: a, removed, inserted: text.to_string(), mergeable: plain, group: self.group }),
         }
         self.cursor = end;
         self.anchor = None;
@@ -392,12 +416,14 @@ impl Tab {
     }
 
     fn ensure_visible(&mut self, view_h: f32) {
+        // scrolloff=3 in modal mode
+        let m = if self.vim.on { 3. * (BASE_PX * LINE_SCALE).round() } else { 0. };
         let top = self.y_of(self.cursor.line);
         let bottom = top + self.line_h(self.cursor.line);
-        if top < self.scroll {
-            self.scroll = top;
-        } else if bottom > self.scroll + view_h {
-            self.scroll = bottom - view_h;
+        if top - m < self.scroll {
+            self.scroll = (top - m).max(0.);
+        } else if bottom + m > self.scroll + view_h {
+            self.scroll = bottom + m - view_h;
         }
         self.clamp_scroll(view_h);
     }
@@ -422,6 +448,8 @@ pub struct Editor {
     pub status: String,
     /// Tab index awaiting a second Ctrl+W to discard unsaved changes.
     confirm_close: Option<usize>,
+    /// Modal (Vim) editing on; `SUPERTERM_VIM=0` or `:set novim` turns it off.
+    modal: bool,
     /// Painted text area (window coordinates), written during paint, read by mouse handlers.
     area: Rc<Cell<Bounds<Pixels>>>,
 }
@@ -466,13 +494,46 @@ fn x_at(line: &gpui::ShapedLine, col: usize, text: &str) -> Pixels {
     if text.is_empty() { px(0.) } else { line.x_for_index(col.min(text.len())) }
 }
 
+/// Key as a Vim-style token (`x`, `<Esc>`, `<C-r>`, `<A-j>`); `None` for keys that mean nothing in modal editing.
+fn vim_token(ks: &gpui::Keystroke) -> Option<String> {
+    let m = ks.modifiers;
+    let key = ks.key.as_str();
+    let named = match key {
+        "escape" => "Esc",
+        "enter" => "CR",
+        "backspace" => "BS",
+        "tab" => "Tab",
+        "delete" => "Del",
+        "left" => "Left",
+        "right" => "Right",
+        "up" => "Up",
+        "down" => "Down",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some(format!("<{named}>"));
+    }
+    if key == "space" && !is_cmd(&m) {
+        return Some(" ".into());
+    }
+    if key.chars().count() == 1 && (is_cmd(&m) || m.alt) {
+        let k = key.to_lowercase();
+        return Some(format!("<{}-{k}>", if m.alt && !is_cmd(&m) { "A" } else { "C" }));
+    }
+    ks.key_char.as_deref().filter(|s| s.chars().count() == 1 && s.chars().all(|c| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(&c))).map(String::from)
+}
+
 fn is_cmd(m: &Modifiers) -> bool {
     m.control || m.platform
 }
 
 impl Editor {
     pub fn new() -> Editor {
-        Editor { tabs: vec![], active: 0, status: String::new(), confirm_close: None, area: Rc::new(Cell::new(Bounds::default())) }
+        Editor { tabs: vec![], active: 0, status: String::new(), confirm_close: None, modal: std::env::var("SUPERTERM_VIM").map_or(true, |v| v != "0"), area: Rc::new(Cell::new(Bounds::default())) }
     }
 
     pub fn open(&mut self, path: &str) -> std::io::Result<()> {
@@ -481,12 +542,12 @@ impl Editor {
             Some(i) => {
                 // never clobber unsaved edits with a reload
                 if !self.tabs[i].dirty() {
-                    self.tabs[i] = Tab::open(path)?;
+                    self.tabs[i] = Tab::open_with(path, self.modal)?;
                 }
                 self.active = i;
             }
             None => {
-                self.tabs.push(Tab::open(path)?);
+                self.tabs.push(Tab::open_with(path, self.modal)?);
                 self.active = self.tabs.len() - 1;
             }
         }
@@ -496,6 +557,54 @@ impl Editor {
 
     fn view_h(&self) -> f32 {
         self.area.get().size.height.into()
+    }
+
+    fn act(&mut self, act: Act) -> KeyResult {
+        let n = self.tabs.len();
+        match act {
+            Act::None => KeyResult::Handled,
+            Act::NextTab(d) => {
+                self.active = (self.active as isize + d).rem_euclid(n as isize) as usize;
+                KeyResult::Handled
+            }
+            Act::Reload => {
+                let path = self.tabs[self.active].path.clone();
+                match Tab::open_with(&path, true) {
+                    Ok(nt) => self.tabs[self.active] = nt,
+                    Err(e) => self.status = format!("E484: {e}"),
+                }
+                KeyResult::Handled
+            }
+            Act::SetModal(on) => {
+                self.modal = on;
+                for t in &mut self.tabs {
+                    if on && !t.eol && !t.dirty() && t.buf.lines.len() > 1 && t.buf.lines.last().is_some_and(|l| l.text.is_empty()) {
+                        t.buf.lines.pop(); // the final newline is not a line in modal editing
+                        t.eol = true;
+                        t.cursor.line = t.cursor.line.min(t.buf.lines.len() - 1);
+                    }
+                    if !on && t.eol {
+                        t.buf.lines.push(Line { text: String::new(), style: Style::default() });
+                        t.eol = false;
+                    }
+                    t.vim.on = on;
+                    t.vim.mode = Mode::Normal;
+                    t.anchor = None;
+                }
+                self.status = format!("modal editing {}", if on { "on" } else { "off" });
+                KeyResult::Handled
+            }
+            Act::Quit(force) => {
+                if !force && self.tabs[self.active].dirty() {
+                    self.status = "E37: No write since last change (add ! to override)".into();
+                    return KeyResult::Handled;
+                }
+                self.tabs.remove(self.active);
+                self.active = self.active.min(n.saturating_sub(2));
+                self.status.clear();
+                if n == 1 { KeyResult::Emptied } else { KeyResult::Handled }
+            }
+        }
     }
 
     pub fn key(&mut self, ev: &KeyDownEvent, cx: &mut App) -> KeyResult {
@@ -519,9 +628,24 @@ impl Editor {
             self.active = if key == "pageup" { (self.active + n - 1) % n } else { (self.active + 1) % n };
             return KeyResult::Handled;
         }
+        if key == "f7" {
+            return self.act(Act::SetModal(!self.modal));
+        }
         let vh = self.view_h();
         let page = ((vh / (BASE_PX * LINE_SCALE).round()) as isize - 1).max(1);
+        let line_h = (BASE_PX * LINE_SCALE).round();
         let t = &mut self.tabs[self.active];
+        if t.vim.on && !(is_cmd(&m) && (m.shift || key == "s")) {
+            let Some(tok) = vim_token(ks) else { return KeyResult::Ignored };
+            t.view_h = vh;
+            t.vim.page = page as usize + 1;
+            t.vim.top = (t.scroll / line_h) as usize;
+            t.vim.bottom = ((t.scroll + vh) / line_h) as usize;
+            let act = t.vim_key(&tok, cx);
+            t.ensure_visible(vh);
+            self.status = t.vim.label();
+            return self.act(act);
+        }
         let sh = m.shift;
         let word = m.control || m.alt;
         let cmd = is_cmd(&m);
@@ -689,6 +813,8 @@ impl Editor {
             y += h;
         }
         let (cursor, sel) = (t.cursor, t.selection());
+        let (rel, block) = (t.vim.on, t.vim.on && t.vim.mode != Mode::Insert);
+        let cwidth = shape("0", BASE_PX, rgb(FG).into(), window).width();
         let area = self.area.clone();
         canvas(
             |_, _, _| (),
@@ -696,6 +822,11 @@ impl Editor {
                 area.set(bounds);
                 window.paint_quad(fill(bounds, rgb(BG)));
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    if rel {
+                        // colorcolumn=80
+                        let x = gutter + f32::from(cwidth) * 80.;
+                        window.paint_quad(fill(Bounds::new(bounds.origin + point(px(x), px(0.)), size(px(1.), bounds.size.height)), rgb(0x333333)));
+                    }
                     for (i, ry, h, fpx, text, spans, img) in &rows {
                         let origin = bounds.origin + point(px(gutter), px(*ry));
                         let shaped = shape_styled(text, spans, *fpx, window);
@@ -709,7 +840,8 @@ impl Editor {
                             }
                             window.paint_quad(fill(Bounds::new(origin + point(x0, px(0.)), size(x1 - x0, px(*h))), rgb(SEL_BG)));
                         }
-                        let num = shape(&(i + 1).to_string(), BASE_PX, rgb(DIM).into(), window);
+                        let label = if rel { cursor.line.abs_diff(*i).to_string() } else { (i + 1).to_string() };
+                        let num = shape(&label, BASE_PX, rgb(if rel && cursor.line == *i { FG } else { DIM }).into(), window);
                         let _ = num.paint(bounds.origin + point(px(gutter - GUTTER_PAD) - num.width(), px(*ry)), px(*h), gpui::TextAlign::Left, None, window, cx);
                         if let Some(img) = img {
                             let (w, ih) = Tab::img_size(img);
@@ -721,7 +853,14 @@ impl Editor {
                         if cursor.line == *i && img.is_none() {
                             let x = x_at(&shaped, cursor.col, text);
                             let color = if focused { rgb(0xffffff) } else { rgb(DIM) };
-                            window.paint_quad(fill(Bounds::new(origin + point(x, px(0.)), size(px(2.), px(*h))), color));
+                            let w = if block {
+                                let next = text[cursor.col.min(text.len())..].chars().next().map_or(0, |c| c.len_utf8());
+                                if next > 0 { x_at(&shaped, cursor.col + next, text) - x } else { px(*fpx * 0.6) }
+                            } else {
+                                px(2.)
+                            };
+                            let color = if block && focused { gpui::hsla(0., 0., 1., 0.55) } else { color.into() };
+                            window.paint_quad(fill(Bounds::new(origin + point(x, px(0.)), size(w, px(*h))), color));
                         }
                     }
                 });

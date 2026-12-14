@@ -48,6 +48,33 @@
     markdown shows for editing. `line_h` reports the image height, so scroll/hit-test/`y_of` need no special cases
 - `src/main.rs`: arg dispatch, `Root` view (tabs + status bar around the editor canvas), focus cue = accent bar
 
+## Modal editing (LazyVim setup)
+Source of truth is the maintainer's `~/.config/nvim` (LazyVim + `lua/config/{keymaps,options}.lua`, `general_options.lua`). `src/editor/vim.rs` (child module of
+`editor`, works on `Tab` internals) is a key-token state machine: `Editor::key` turns a `KeyDownEvent` into a token (`x`, `<Esc>`, `<C-r>`, `<A-j>`), `Tab::vim_key`
+interprets it. Clipboard goes through the `Clip` trait, so `cargo test` unit-tests the logic without a window. `F7` toggles modal/plain editing (`:set novim` / `:set vim`
+too; `SUPERTERM_VIM=0` starts plain); the plain mode is the earlier non-modal editor and keeps its own playtest.
+- buffer: in modal mode the final newline is not an extra empty line (`Tab::eol`, restored on save, like `fixendofline` off)
+- undo: edits carry a `group`; every normal-mode command starts a new group and `u`/`Ctrl+R` revert/replay a whole group (an insert session is one undo step)
+- `.` repeat: the tokens of the last normal-mode command that changed text (including typed insert text) are replayed; commands started in visual mode are not recorded
+- covered (unit tests in `vim.rs`, end-to-end `scripts/playtest.sh` "modal editing" section driving real X key events and checking saved files):
+  - modes: normal, insert, visual `v`, visual line `V`, `:`/`/`/`?` command line; status text shows `-- INSERT --`, pending keys, messages; block cursor (normal/visual), bar (insert)
+  - motions: `h j k l w W b B e E ge gE 0 ^ $ g_ gg G {N}G { } % f F t T ; , H M L n N * #`, `Ctrl+D/U/F/B`, counts, `+ - <CR>`, `gj gk`(= `j k`, no soft wrap)
+  - operators: `d c y > < gu gU g~ gc` (+ doubled forms `dd cc yy >> << guu g~~ gcc`), `D C Y x X s S r ~ J gJ p P o O i a I A gI`, `cw` as `ce`, `dw` stops at line end, exclusive-to-linewise rule
+  - text objects: `iw aw iW aW`, quotes `i" a" i' a' i` a`` (single, double, backtick), `i( a( ib ab`, `i[ a[`, `i{ a{ iB aB`, `i< a<`, `ip ap`; also in visual mode
+  - visual: `o d x c s y p P u U ~ > < J : gc`, text objects extend the selection
+  - registers: unnamed register is the system clipboard (`clipboard=unnamed`): every yank/delete writes it, `p`/`P` read it; linewise-ness is remembered while the clipboard still holds our text,
+    otherwise a trailing newline means linewise. `"_` black hole is honored, other named registers are ignored
+  - ex: `:w :wq :x :q :q! :bd :bn :bp :e! :noh :set (vim|novim)`, `:N`, ranges `.`, `$`, `%`, `a,b`, `'<,'>`, `:s/pat/rep/[g]` (literal text, not regex), `:d`, `:j`
+  - maintainer's mappings: insert `jk`/`kj` = `<Esc>` (300 ms `timeoutlen`), insert `<Space><Space>m` = `$$<Left>` and `<Space><Space>mm` = display-math block,
+    LazyVim `Ctrl+S` save, `Alt+j/k` move line, `]b`/`[b` next/previous buffer (tab), `<Esc>`/`Ctrl+C` leave modes, `gcc`/`gc` comment toggle by file extension
+  - options mirrored: `relativenumber` (current line shows 0), `scrolloff=3`, `colorcolumn=80` line, `expandtab`/`shiftwidth=4`/`tabstop=4`, autoindent, `confirm`-like `:q` refusal (E37)
+- deliberately not mirrored (no sense in a plain editor pane): `<leader>` mappings that shell out or need plugins (`<Space>co/cu` open in VS Code/Cursor, `<Space>dv` Diffview, `<Space>db` dapui,
+  `<Space>l` `:lua`, `<Space>vvvv` scrollbind split, `<Space>rrrr` reload, icon picker, fzf-lua, LSP, completion, treesitter, spell, `hlsearch` highlights, lazy.nvim)
+- gaps: regex in `/` and `:s` (literal only, smartcase kept), visual block `Ctrl+V` (falls back to char visual), macros `q`/`@`, marks, named registers, `Ctrl+O/I` jumplist, `Ctrl+E/Y` scroll,
+  `zz/zt/zb` approximate, `gv`, `R` replace mode, insert `Ctrl+R/N/P`, counts on insert (`3ix`), `{`/`}` and `%` as visual-block, folds, windows/splits (`Ctrl+W` is tab close, not the window prefix),
+  `it`/`at` tag objects, dot-repeat of visual-mode commands, search highlighting and incremental search, soft-wrap-aware `gj/gk`, `:s` flags other than `g`, the 300 ms timeout for `<Space><Space>m`
+  is checked at the next key only (a lone space is inserted immediately), mouse drag does not enter visual mode
+
 ## tmux, ssh, Neovim (macOS first)
 Decision: no built-in multiplexer for now. The terminal's job is to be a faithful host for real `ssh`, real `tmux` and Neovim; the
 workflow in the maintainer's configs (tmux prefix `C-a`, `h/j/k/l` pane moves, `v`/`b` splits, `mouse on`, `set-clipboard on`,

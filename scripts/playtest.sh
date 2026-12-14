@@ -14,13 +14,13 @@ shot() { import -window root "$work/$1.png"; }
 
 gcc -o "$work/xkeys" "$root/scripts/xkeys.c" -lX11 -lXtst || { echo "FAIL: build xkeys"; exit 1; }
 keys() { "$work/xkeys" "$@"; sleep 0.5; }
-bin=$root/target/debug/superterm
+bin=${CARGO_TARGET_DIR:-$root/target}/debug/superterm
 export DISPLAY=:96 XDG_RUNTIME_DIR=$work SHELL=/bin/bash
 icd=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
 [ -e "$icd" ] && export VK_DRIVER_FILES=$icd
 Xvfb :96 -screen 0 1280x720x24 2>/dev/null & xvfb=$!
 sleep 1
-export PATH=$root/target/debug:$PATH
+export PATH=${CARGO_TARGET_DIR:-$root/target}/debug:$PATH
 printf 'one\n' > "$work/a.txt"; printf 'two\n' > "$work/b.txt"
 (cd "$work" && PS1='$ ' exec "$bin" 2> "$work/app.log") & app=$!
 sock=$work/superterm-$app.sock
@@ -47,7 +47,7 @@ keys resize:900,500; sleep 1; "$bin" send 'echo cols=$(tput cols) lines=$(tput l
 # --- editor: edit, select, clipboard, undo/redo, save, scroll, mouse, discard confirm ---
 printf 'hello\nworld\n' > "$work/e.txt"; printf 'abcdefgh\n' > "$work/m.txt"; seq -f 'line %g of the big file' 1 300 > "$work/big.txt"
 "$bin" send "clear; superterm open $work/e.txt; superterm open $work/m.txt; superterm open $work/big.txt\n"; sleep 1.5
-keys F6 ctrl+End; shot ed-big-end
+keys F6 F7 ctrl+End; shot ed-big-end   # F7: the editor starts modal; these cases cover the non-modal mode
 keys Page_Up Page_Up Up; shot ed-big-scrolled
 keys wheel:-5,700,300; shot ed-big-wheel
 keys ctrl+w                                    # big.txt clean: closes without prompt
@@ -84,6 +84,32 @@ keys Down; shot md-image-shown               # cursor moved off: image drawn
 keys ctrl+Home t:X ctrl+s
 check "$work/r.md" "$(printf 'X# Big Title\n\n## Section\n\nProse with `mono code` inside.\n\n![pic](pic.png)\n\nafter image\n')" "markdown stays editable and saves plain text"
 keys ctrl+w
+
+# --- modal editing (LazyVim-style): F7 turns it on again; checks go through `:w` and the saved file ---
+printf 'alpha beta gamma\nsecond line\nthird line\nfourth\n' > "$work/v.txt"
+"$bin" send "clear; superterm open $work/v.txt\n"; sleep 1.5
+keys F6 F7; shot vim-normal
+keys t:dw j t:cwSECOND Escape j t:x; shot vim-edited
+keys t::w Return; shot vim-written
+check "$work/v.txt" "$(printf 'beta gamma\nSECOND line\nthirdline\nfourth\n')" "vim: dw, cw, x, :w"
+keys t:gg t:yyjp; shot vim-paste
+keys t:u; keys ctrl+r; keys t::w Return
+check "$work/v.txt" "$(printf 'beta gamma\nSECOND line\nbeta gamma\nthirdline\nfourth\n')" "vim: yy p, u, Ctrl+R"
+keys t:G t:onew space t:tail t:jk; keys t::w Return; shot vim-insert-jk
+check "$work/v.txt" "$(printf 'beta gamma\nSECOND line\nbeta gamma\nthirdline\nfourth\nnew tail\n')" "vim: o, insert text, jk leaves insert"
+keys t:gg t:Vj t:d; keys t:dd t:.; keys t::w Return
+check "$work/v.txt" "$(printf 'fourth\nnew tail\n')" "vim: linewise visual d, dd, dot repeat"
+keys t:2yy; shot vim-visual
+keys F6; "$bin" send 'cat > '"$work"'/vclip.txt\n'; sleep 0.5; keys ctrl+shift+v Return ctrl+d
+check "$work/vclip.txt" "$(printf 'fourth\nnew tail')" "vim: yank goes to the system clipboard"
+"$bin" send 'printf "\\e]52;c;%s\\a" $(printf from-term | base64)\n'; sleep 0.5
+keys F6 t:gg t:A space Escape t:p; keys t::w Return
+check "$work/v.txt" "$(printf 'fourth from-term\nnew tail\n')" "vim: p pastes the system clipboard"
+keys t:gg t:cc t:ab; keys ctrl+c t:0 t:yiw t::%s/ab/XY/ Return t::w Return; shot vim-substitute
+check "$work/v.txt" "$(printf 'XY\nnew tail\n')" "vim: cc, Ctrl+C, :%s, :w"
+keys t:ix Escape t::q Return; shot vim-q-refused
+keys t::q! Return; sleep 0.5; shot vim-closed
+"$bin" send 'clear\n'
 at() { echo "$((9 * $1 + 8)),$((3 + 19 * $2 + 9))"; }  # cell COL ROW -> pixel centre
 drag() { keys "mv:$(at $1 $2)" bd:1 "mv:$(at $3 $4)" bu:1; }
 send() { "$bin" send "$1"; sleep 0.5; }
