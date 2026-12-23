@@ -14,3 +14,10 @@ smol = "2"
 
 [build-dependencies]
 cc = "1"
+
+# Faster builds, smaller `target/`: backtraces keep file and line, only debuggers lose information.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
