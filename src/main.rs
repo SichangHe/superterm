@@ -1,5 +1,7 @@
 //! Super term: a native terminal (libghostty-vt) with an editor pane summoned from the shell. UI: GPUI.
 mod ctl;
+mod doc;
+mod docview;
 mod editor;
 mod layout;
 mod pty;
@@ -7,13 +9,14 @@ mod term;
 mod vt;
 
 use ctl::Cmd;
+use docview::{DocEvent, DocView};
 use editor::{Editor, KeyResult};
 use gpui::{prelude::*, *};
 use gpui_platform::application;
 use term::{Term, ACCENT};
 
 fn usage() -> String {
-    "usage: superterm            run the app\n       superterm open FILE  open FILE in the editor pane (inside a superterm shell)\n       superterm send TEXT  type TEXT into the terminal (escapes: \\n \\r \\t \\e)".into()
+    "usage: superterm            run the app\n       superterm open FILE  open FILE in the editor pane (inside a superterm shell)\n       superterm view FILE  show a Markdown or HTML FILE as a document: links, checkboxes\n       superterm send TEXT  type TEXT into the terminal (escapes: \\n \\r \\t \\e)".into()
 }
 
 /// Resolves a user-given path against the current dir without requiring it to exist.
@@ -27,6 +30,7 @@ fn main() {
     let res = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => run(),
         ["open", f] => absolute(f).and_then(|f| ctl::client(&format!("open {f}"))),
+        ["view", f] => absolute(f).and_then(|f| ctl::client(&format!("view {f}"))),
         ["send", t] => ctl::client(&format!("send {t}")),
         _ => Err(usage()),
     };
@@ -36,25 +40,91 @@ fn main() {
     }
 }
 
-/// Root view: terminal on the left, editor pane on the right once a file is opened.
+/// Root view: terminal on the left; on the right the editor or a document, once one is opened.
 struct Root {
     term: Term,
     editor: Editor,
+    doc: Option<Entity<DocView>>,
+    /// The document covers the editor (it also shows when the editor is empty).
+    doc_front: bool,
     term_focus: FocusHandle,
     editor_focus: FocusHandle,
 }
 
 impl Root {
     fn open(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        self.editor.open(&path.to_string_lossy())
+        self.editor.open(&path.to_string_lossy())?;
+        self.doc_front = false;
+        Ok(())
+    }
+
+    // 🧑 "Render documents nicely in. Something like an HTML. But that that can also be interacted with."
+    fn view_doc(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.doc {
+            Some(d) => d.update(cx, |d, cx| {
+                if d.path == docview::canonical(path) { d.reload() } else { d.go(path, "") }
+                cx.notify();
+            }),
+            None => {
+                let doc = cx.new(|cx| DocView::open(path, cx.focus_handle()));
+                cx.subscribe_in(&doc, window, Self::doc_event).detach();
+                self.doc = Some(doc);
+            }
+        }
+        self.doc_front = true;
+    }
+
+    fn doc_event(&mut self, doc: &Entity<DocView>, ev: &DocEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            DocEvent::Close => {
+                self.doc = None;
+                self.focus_side(window, cx);
+            }
+            DocEvent::Edit(path) => match self.open(path) {
+                Ok(()) => self.editor_focus.focus(window, cx),
+                Err(e) => doc.update(cx, |d, _| d.status = format!("{}: {e}", path.display())),
+            },
+            DocEvent::Toggle(ix) => {
+                doc.update(cx, |_, cx| cx.notify());
+                let path = doc.read(cx).path.clone();
+                let tab = self.editor.tabs.iter().position(|t| docview::canonical(t.path.as_ref()) == path);
+                if tab.is_some_and(|t| self.editor.tabs[t].dirty()) {
+                    doc.update(cx, |d, _| d.status = "unsaved edits in the editor: save them first".into());
+                } else {
+                    let flipped = doc.update(cx, |d, _| d.toggle(*ix).map(|(at, mark)| (d.line_col(at), mark)));
+                    if let (Some(t), Some((at, mark))) = (tab, flipped) {
+                        if !self.editor.tabs[t].flip_mark(at, mark) {
+                            if let Err(e) = self.editor.reload(t) {
+                                self.editor.status = e.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn shown_doc(&self) -> Option<&Entity<DocView>> {
+        self.doc.as_ref().filter(|_| self.doc_front || self.editor.tabs.is_empty())
+    }
+
+    /// Focuses the right pane, or the terminal if there is none.
+    fn focus_side(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.shown_doc() {
+            Some(d) => d.read(cx).focus.clone().focus(window, cx),
+            None if self.editor.tabs.is_empty() => self.term_focus.focus(window, cx),
+            None => self.editor_focus.focus(window, cx),
+        }
     }
 }
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let doc = self.shown_doc().cloned();
         let has_editor = !self.editor.tabs.is_empty();
         let size = window.viewport_size();
-        let term_w = if has_editor { size.width / 2. } else { size.width };
+        let term_w = if has_editor || doc.is_some() { size.width / 2. } else { size.width };
         let term_focused = self.term_focus.is_focused(window);
         let editor_focused = self.editor_focus.is_focused(window);
         let mut term = div()
@@ -65,8 +135,8 @@ impl Render for Root {
             .border_t_3()
             .border_color(if term_focused { rgb(ACCENT) } else { rgb(0x1e1e1e) })
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "f6" && !this.editor.tabs.is_empty() {
-                    this.editor_focus.focus(window, cx);
+                if ev.keystroke.key == "f6" && (this.doc.is_some() || !this.editor.tabs.is_empty()) {
+                    this.focus_side(window, cx);
                 } else {
                     this.term.key_down(&ev.keystroke, ev.is_held, cx);
                 }
@@ -99,6 +169,19 @@ impl Render for Root {
                 }));
         }
         let root = div().flex().size_full().bg(rgb(0x1e1e1e)).child(term);
+        if let Some(doc) = doc {
+            return root.child(
+                div()
+                    .w(size.width - term_w)
+                    .h_full()
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "f6" {
+                            this.term_focus.focus(window, cx);
+                        }
+                    }))
+                    .child(doc),
+            );
+        }
         if !has_editor {
             return root;
         }
@@ -124,7 +207,12 @@ impl Render for Root {
                         this.term_focus.focus(window, cx);
                     } else {
                         match this.editor.key(ev, cx) {
-                            KeyResult::Emptied => this.term_focus.focus(window, cx),
+                            KeyResult::Emptied => {
+                                if let Some(d) = &this.doc {
+                                    d.update(cx, |d, _| d.reload());
+                                }
+                                this.focus_side(window, cx);
+                            }
                             KeyResult::Ignored => return,
                             KeyResult::Handled => {}
                         }
@@ -182,16 +270,21 @@ fn run() -> Result<(), String> {
                 cx.new(|cx| {
                     let term_focus = cx.focus_handle();
                     term_focus.focus(window, cx);
-                    cx.spawn(async move |this: WeakEntity<Root>, cx| {
+                    cx.spawn_in(window, async move |this: WeakEntity<Root>, cx| {
                         while let Ok(cmd) = rx.recv().await {
-                            let _ = this.update(cx, |this, cx| {
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                let in_term = this.term_focus.is_focused(window);
                                 match cmd {
                                     Cmd::Open(p) => {
                                         if let Err(e) = this.open(&p) {
                                             eprintln!("superterm: {}: {e}", p.display());
                                         }
                                     }
+                                    Cmd::View(p) => this.view_doc(&p, window, cx),
                                     Cmd::Send(b) => this.term.send(&b),
+                                }
+                                if !in_term {
+                                    this.focus_side(window, cx); // the focused pane may just have been covered
                                 }
                                 cx.notify();
                             });
@@ -213,6 +306,8 @@ fn run() -> Result<(), String> {
                     Root {
                         term: Term::new(pty, cx).expect("libghostty-vt init failed"),
                         editor: Editor::new(),
+                        doc: None,
+                        doc_front: false,
                         term_focus,
                         editor_focus: cx.focus_handle(),
                     }

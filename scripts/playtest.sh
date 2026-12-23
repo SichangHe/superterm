@@ -1,33 +1,49 @@
 #!/usr/bin/env bash
-# Drives the GPUI app under Xvfb (lavapipe software Vulkan) with real X events: typing, colors,
-# emoji/CJK, scrollback wheel, resize, `superterm open/send`, focus swap. Screenshots land in a
-# temp dir (printed). Prints only failures. Run `cargo build` first.
-set -uo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
-work=$(mktemp -d /tmp/playtest.XXX)
-cleanup() { kill "${app:-}" "${xvfb:-}" 2>/dev/null; tmux -L st kill-server 2>/dev/null; tmux -L st2 kill-server 2>/dev/null; }
-trap cleanup EXIT
-rc=0
-fail() { echo "FAIL: $*" >&2; rc=1; }
-check() { [ "$(cat "$1" 2>/dev/null)" = "$2" ] || fail "$3: want [$2] got [$(cat "$1" 2>/dev/null)]"; }
-shot() { import -window root "$work/$1.png"; }
+# Drives the GPUI app under Xvfb (lavapipe software Vulkan) with real X events. Screenshots land in temp dirs (printed).
+# Prints only failures. Run `cargo build` first. usage: playtest.sh [PART]
+# PART: app editor vim input tmux ssh doc; without one, all run in parallel, each with its own app and display.
+parts=(app editor vim input tmux ssh doc)
+if [ $# = 0 ]; then
+  set -o pipefail
+  pids=(); rc=0
+  for p in "${parts[@]}"; do bash "$0" "$p" 2>&1 | sed "s/^/$p: /" & pids+=($!); done
+  for p in "${pids[@]}"; do wait "$p" || rc=1; done
+  exit $rc
+fi
+part=$1
+for i in "${!parts[@]}"; do [ "${parts[i]}" = "$part" ] && disp=$((100 + 10 * i)); done
+. "$(dirname "$0")/playtest_lib.sh"
+[ "$part" = doc ] && . "$root/scripts/playtest_doc.sh"
+declare -A tmux_server=([input]=st [ssh]=st2 [tmux]=st3)
+cleanup() { kill "$app" "$xvfb" ${http:-} 2>/dev/null; [ -z "${tmux_server[$part]:-}" ] || tmux -L "${tmux_server[$part]}" kill-server 2>/dev/null; }
 
-gcc -o "$work/xkeys" "$root/scripts/xkeys.c" -lX11 -lXtst || { echo "FAIL: build xkeys"; exit 1; }
-keys() { "$work/xkeys" "$@"; sleep 0.5; }
-bin=${CARGO_TARGET_DIR:-$root/target}/debug/superterm
-export DISPLAY=:96 XDG_RUNTIME_DIR=$work SHELL=/bin/bash
-icd=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-[ -e "$icd" ] && export VK_DRIVER_FILES=$icd
-Xvfb :96 -screen 0 1280x720x24 2>/dev/null & xvfb=$!
-sleep 1
-export PATH=${CARGO_TARGET_DIR:-$root/target}/debug:$PATH
-printf 'one\n' > "$work/a.txt"; printf 'two\n' > "$work/b.txt"
-(cd "$work" && PS1='$ ' exec "$bin" 2> "$work/app.log") & app=$!
-sock=$work/superterm-$app.sock
-for _ in $(seq 100); do [ -S "$sock" ] && break; sleep 0.2; done
-[ -S "$sock" ] || { echo "FAIL: no control socket"; exit 1; }
-export SUPERTERM_SOCK=$sock
-sleep 4
+# --- shared by the parts that type into the terminal ---
+at() { echo "$((9 * $1 + 8)),$((3 + 19 * $2 + 9))"; }  # cell COL ROW -> pixel centre
+drag() { keys "mv:$(at $1 $2)" bd:1 "mv:$(at $3 $4)" bu:1; }
+send() { "$bin" send "$1"; sleep 0.5; }
+# `cap N FILE` captures N raw bytes the terminal sends the shell, shown as `cat -v`, into FILE.
+printf '%s\n' 'cap() { stty raw -echo; head -c "$1" | cat -v > "$2"; stty sane; }' > "$work/cap.sh"
+# tmux.conf semantics of the maintainer (prefix C-a, hjkl navigate, v/b split, mouse, clipboard)
+cat > "$work/mytmux.conf" <<'EOF'
+unbind C-b
+set -g prefix C-a
+bind C-a send-prefix
+bind h select-pane -L
+bind j select-pane -D
+bind k select-pane -U
+bind l select-pane -R
+bind-key v split-window -h
+bind-key b split-window
+set -s escape-time 0
+set -g mouse on
+set -g default-terminal "xterm-256color"
+set -s set-clipboard on
+set -g allow-passthrough on
+set-option -g pane-active-border-style fg=red
+EOF
+
+# --- typing, colors, emoji/CJK, scrollback wheel, `superterm open/send`, focus swap, resize ---
+part_app() {
 shot start
 keys 't:echo typed-ok' Return; shot typed
 "$bin" send 'printf "\\e[1mbold\\e[0m \\e[4munder\\e[0m \\e[31mred\\e[32mgreen\\e[44mbluebg\\e[0m \\e[38;2;255;128;0mtruecolor\\e[0m\\n"\n'
@@ -41,10 +57,10 @@ sleep 1.5; shot editor-open
 "$bin" send 'echo cols=$(tput cols)\n'; sleep 0.5; shot half-cols
 keys F6; shot editor-focus; keys ctrl+w; shot after-close; keys F6; shot terminal-focus
 keys resize:900,500; sleep 1; "$bin" send 'echo cols=$(tput cols) lines=$(tput lines)\n'; sleep 0.7; shot resized
-
-# --- input: selection/clipboard, paste, mouse reporting, key encoding, vim, tmux ---
+}
 
 # --- editor: edit, select, clipboard, undo/redo, save, scroll, mouse, discard confirm ---
+part_editor() {
 printf 'hello\nworld\n' > "$work/e.txt"; printf 'abcdefgh\n' > "$work/m.txt"; seq -f 'line %g of the big file' 1 300 > "$work/big.txt"
 "$bin" send "clear; superterm open $work/e.txt; superterm open $work/m.txt; superterm open $work/big.txt\n"; sleep 1.5
 keys F6 F7 ctrl+End; shot ed-big-end   # F7: the editor starts modal; these cases cover the non-modal mode
@@ -84,11 +100,13 @@ keys Down; shot md-image-shown               # cursor moved off: image drawn
 keys ctrl+Home t:X ctrl+s
 check "$work/r.md" "$(printf 'X# Big Title\n\n## Section\n\nProse with `mono code` inside.\n\n![pic](pic.png)\n\nafter image\n')" "markdown stays editable and saves plain text"
 keys ctrl+w
+}
 
-# --- modal editing (LazyVim-style): F7 turns it on again; checks go through `:w` and the saved file ---
+# --- modal editing (LazyVim-style); checks go through `:w` and the saved file ---
+part_vim() {
 printf 'alpha beta gamma\nsecond line\nthird line\nfourth\n' > "$work/v.txt"
 "$bin" send "clear; superterm open $work/v.txt\n"; sleep 1.5
-keys F6 F7; shot vim-normal
+keys F6; shot vim-normal
 keys t:dw j t:cwSECOND Escape j t:x; shot vim-edited
 keys t::w Return; shot vim-written
 check "$work/v.txt" "$(printf 'beta gamma\nSECOND line\nthirdline\nfourth\n')" "vim: dw, cw, x, :w"
@@ -109,12 +127,10 @@ keys t:gg t:cc t:ab; keys ctrl+c t:0 t:yiw t::%s/ab/XY/ Return t::w Return; shot
 check "$work/v.txt" "$(printf 'XY\nnew tail\n')" "vim: cc, Ctrl+C, :%s, :w"
 keys t:ix Escape t::q Return; shot vim-q-refused
 keys t::q! Return; sleep 0.5; shot vim-closed
-"$bin" send 'clear\n'
-at() { echo "$((9 * $1 + 8)),$((3 + 19 * $2 + 9))"; }  # cell COL ROW -> pixel centre
-drag() { keys "mv:$(at $1 $2)" bd:1 "mv:$(at $3 $4)" bu:1; }
-send() { "$bin" send "$1"; sleep 0.5; }
-# `cap N FILE` captures N raw bytes the terminal sends the shell, shown as `cat -v`, into FILE.
-printf '%s\n' 'cap() { stty raw -echo; head -c "$1" | cat -v > "$2"; stty sane; }' > "$work/cap.sh"
+}
+
+# --- selection/clipboard, paste, mouse reporting, key encoding, vim, tmux mouse ---
+part_input() {
 send ". $work/cap.sh; clear; echo SELECT-ME-please\n"
 shot sel-before
 drag 0 0 15 0; shot sel-drag
@@ -168,25 +184,10 @@ check "$work/tmux1.txt" "%0" "tmux click left pane"
 check "$work/tmux2.txt" "%1" "tmux click right pane"
 send 'seq 1 200\n'; keys wheel:-10,700,300; shot tmux-wheel
 send 'q'; send 'tmux -L st kill-server\n'
+}
 
-# --- ssh + tmux with the maintainer's tmux.conf semantics (prefix C-a, hjkl navigate, v/b split, mouse, clipboard) ---
-cat > "$work/mytmux.conf" <<'EOF'
-unbind C-b
-set -g prefix C-a
-bind C-a send-prefix
-bind h select-pane -L
-bind j select-pane -D
-bind k select-pane -U
-bind l select-pane -R
-bind-key v split-window -h
-bind-key b split-window
-set -s escape-time 0
-set -g mouse on
-set -g default-terminal "xterm-256color"
-set -s set-clipboard on
-set -g allow-passthrough on
-set-option -g pane-active-border-style fg=red
-EOF
+# --- OSC 52 clipboard, tmux with the maintainer's keys ---
+part_tmux() {
 send 'clear\n'
 # OSC 52 write -> app clipboard (paste proves it); read request (?) must not leak the clipboard
 send 'printf "\\e]52;c;%s\\a" $(printf osc52-ok | base64); sleep 0.3; cat > '"$work"'/osc1.txt\n'; keys ctrl+shift+v Return ctrl+d
@@ -195,7 +196,7 @@ send 'stty raw -echo; printf "\\e]52;c;?\\a"; timeout 1 head -c 4 | cat -v > '"$
 sleep 1.5
 check "$work/osc2.txt" "" "OSC 52 read query gets no reply"
 # tmux (user conf) local
-send 'clear; tmux -L st -f '"$work"'/mytmux.conf new -s st\n'; sleep 1
+send 'clear; tmux -L st3 -f '"$work"'/mytmux.conf new -s st\n'; sleep 1
 keys ctrl+a t:v; sleep 0.4
 send 'echo $TMUX_PANE > '"$work"'/t1.txt\n'
 keys ctrl+a t:h; send 'echo $TMUX_PANE > '"$work"'/t2.txt\n'
@@ -210,9 +211,11 @@ check "$work/osc3.txt" "tmux-clip" "tmux set-clipboard -> OSC 52 -> app clipboar
 # `superterm open` from inside tmux started without the env var (stale/missing SUPERTERM_SOCK)
 printf 'from tmux\n' > "$work/tm.txt"
 send 'env -u SUPERTERM_SOCK '"$bin"' open '"$work"'/tm.txt\n'; sleep 1; shot tmux-open-editor
-tmux -L st kill-server 2>/dev/null; sleep 0.5; send 'clear\n'
+tmux -L st3 kill-server 2>/dev/null; sleep 0.5; send 'clear\n'
+}
 
-# ssh to a private throwaway sshd on 127.0.0.1 (no real accounts/keys touched)
+# --- ssh to a private throwaway sshd on 127.0.0.1 (no real accounts/keys touched) ---
+part_ssh() {
 sd=$work/sshd; mkdir -p "$sd"
 ssh-keygen -q -t ed25519 -N "" -f "$sd/hk"; ssh-keygen -q -t ed25519 -N "" -f "$sd/ck"; cp "$sd/ck.pub" "$sd/auth"
 printf 'Port 2298\nListenAddress 127.0.0.1\nHostKey %s/hk\nAuthorizedKeysFile %s/auth\nPidFile %s/pid\nUsePAM no\nPasswordAuthentication no\nStrictModes no\nAllowStreamLocalForwarding yes\nStreamLocalBindUnlink yes\n' "$sd" "$sd" "$sd" > "$sd/sshd.conf"
@@ -226,7 +229,7 @@ if /usr/sbin/sshd -f "$sd/sshd.conf" -E "$sd/log" 2>/dev/null; then
   # remote `superterm open` through the forwarded socket
   printf 'from ssh\n' > "$work/sh.txt"
   send "LD_LIBRARY_PATH=$LD_LIBRARY_PATH SUPERTERM_SOCK=$work/remote.sock $bin open $work/sh.txt\n"; sleep 1; shot ssh-open-editor
-  keys F6 ctrl+w F6
+  keys F6 ctrl+w   # closing the only tab returns to the terminal
   # key encodings over ssh
   send 'printf "\\e[?1h"; cap 3 '"$work"'/sk1.txt; printf "\\e[?1l"\n'; sleep 2; keys Up
   check "$work/sk1.txt" '^[OA' "ssh: app cursor Up"
@@ -251,5 +254,10 @@ if /usr/sbin/sshd -f "$sd/sshd.conf" -E "$sd/log" 2>/dev/null; then
 else
   echo "SKIP: cannot start a user sshd (no /usr/sbin/sshd); ssh cases not run" >&2
 fi
+}
+
+[ "$part" = app ] || [ "$part" = doc ] || keys resize:900,500
+"part_$part"
+grep -i panic "$work/app.log" && fail "app panicked"
 echo "screenshots: $work"
 exit $rc

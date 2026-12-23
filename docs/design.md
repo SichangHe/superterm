@@ -30,7 +30,7 @@
     - Cmd+C (mac) / Ctrl+Shift+C copies; any typed key clears selection
   - paste: `ghostty_paste_encode` (bracketed iff mode 2004, strips control bytes)
 - `src/ctl.rs`: unix socket, one line per connection
-  - `open ABS_PATH`, `send ESCAPED_TEXT`
+  - `open ABS_PATH`, `view ABS_PATH`, `send ESCAPED_TEXT`
   - client side is the same binary (`superterm open FILE`), found via `$SUPERTERM_SOCK` in the shell env
 - `src/editor.rs`: the editor pane (non-modal; modal keys may layer on `Editor::key` later)
   - `Buffer` = `Vec<Line>`, `Line { text, style }` (`style` = derived `layout::Style { scale, spans, kind }`); `Pos { line, byte col }`; every edit goes through `Buffer::replace`
@@ -47,6 +47,23 @@
   - image lines: drawn instead of text (fitted into 640x240, never upscaled, relative to the file dir, decoded once into `Tab::images`) unless the cursor is on the line, where the raw
     markdown shows for editing. `line_h` reports the image height, so scroll/hit-test/`y_of` need no special cases
 - `src/main.rs`: arg dispatch, `Root` view (tabs + status bar around the editor canvas), focus cue = accent bar
+
+## Document pane (`superterm view FILE`)
+🧑 "Render documents nicely in. Something like an HTML. But that that can also be interacted with."
+- `src/doc.rs`, pure: Markdown -> HTML (`pulldown-cmark`) -> DOM (`html5ever`) -> flat `Vec<Block>`; HTML enters at the second step
+  - one block = text, code, image, table row or rule, plus indent, quote and list marker; `docview` draws each with GPUI elements in a virtualized `list`
+  - a checkbox is a glyph in the text with `Style::check`; both glyphs have equal byte length, so toggling keeps span ranges
+  - Markdown task marks carry their source offset, so a click overwrites one byte of the file in place (and is an undoable edit in an open editor tab)
+- `src/docview.rs`: the pane; emits `DocEvent` for what needs `Root` (close, open in editor, toggle)
+- why no web engine: a browser view (WebKit) would need its own sandbox around page scripts; here no code of the page ever runs
+  - cost: HTML pages lose their CSS, scripts, forms and SVG. Add a web view only if such pages matter
+- what a page can cause, only through a click: `http(s)`/`mailto` link -> system browser; local `.md`/`.html` -> this pane; other local file -> editor;
+  other schemes refused. The header shows a link's real target on hover. Remote images are never fetched
+- toggling refuses when the file changed on disk (reloads) or has unsaved edits in the editor; HTML checkboxes change on screen only
+- the document stays behind the editor: `e` edits the source, closing the last editor tab returns to the reloaded document
+- gaps: no text selection/copy or find, no reload on file change (`r` does it), a page with thousands of nested elements parses slowly
+  (`html5ever` is quadratic in depth) and blocks the window, `<details>` always open,
+  table cells past 64 per row are dropped
 
 ## Modal editing (LazyVim setup)
 Source of truth is the maintainer's `~/.config/nvim` (LazyVim + `lua/config/{keymaps,options}.lua`, `general_options.lua`). `src/editor/vim.rs` (child module of

@@ -1,11 +1,12 @@
 //! Control socket: lets programs in the terminal drive the app (`superterm open FILE`).
-//! Protocol: one line per connection, `open ABS_PATH` or `send TEXT` (TEXT uses `\n \r \t \e \\` escapes).
+//! Protocol: one line per connection, `open ABS_PATH`, `view ABS_PATH` or `send TEXT` (TEXT uses `\n \r \t \e \\` escapes).
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
 pub enum Cmd {
     Open(PathBuf),
+    View(PathBuf),
     Send(Vec<u8>),
 }
 
@@ -41,6 +42,7 @@ fn parse(line: &str) -> Option<Cmd> {
     let (verb, arg) = line.trim_end_matches('\n').split_once(' ')?;
     match verb {
         "open" => Some(Cmd::Open(arg.into())),
+        "view" => Some(Cmd::View(arg.into())),
         "send" => Some(Cmd::Send(unescape(arg))),
         _ => None,
     }

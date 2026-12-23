@@ -27,6 +27,7 @@ Inside its shell:
 
 ```sh
 superterm open FILE   # open FILE in the editor pane (put target/debug on PATH)
+superterm view FILE   # show a Markdown or HTML FILE as a document beside the terminal
 superterm send TEXT   # type TEXT into the terminal (escapes: \n \r \t \e)
 ```
 
@@ -39,6 +40,8 @@ Normal/insert/visual (char, line) modes, counts, operators (`d c y > < gu gU g~ 
 relative line numbers, block/bar cursor. `Ctrl+S` saves, `Ctrl+W` closes the tab, `Ctrl+PageUp/Down` switch tabs, mouse and wheel work.
 Plain mode (`F7`): type to edit, arrows/Home/End/PageUp/PageDown (Shift selects, Ctrl word-wise), Ctrl+A/C/X/V, Ctrl+Z undo,
 Ctrl+Shift+Z / Ctrl+Y redo. A dot on the tab marks unsaved changes. Covered keys and gaps: [docs/design.md](docs/design.md).
+Document pane: click links and checkboxes (Markdown ones are saved to the file). `j k`, `Space`, `Ctrl+D/U`, `g`/`G` and the wheel scroll,
+`Backspace` goes back, `e` edits the source, `r` reloads, `q` closes. Page scripts never run and remote images are not fetched.
 
 ## tmux, ssh, Neovim
 
@@ -49,4 +52,4 @@ For truecolor in remote tmux add `set -as terminal-features ',xterm-256color:RGB
 ## Test
 
 `scripts/playtest.sh` runs the app under Xvfb with Mesa lavapipe (software Vulkan), drives it with
-real X events (XTEST) and `superterm send/open`, and prints the screenshot dir. Look at the PNGs.
+real X events (XTEST) and `superterm send/open`, and prints the screenshot dirs. Look at the PNGs. Its parts run in parallel; `scripts/playtest.sh PART` runs one.

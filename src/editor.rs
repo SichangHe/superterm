@@ -12,9 +12,9 @@ mod vim;
 use vim::{Act, Mode, Vim};
 
 #[cfg(target_os = "macos")]
-const PROSE_FONT: &str = "Helvetica Neue";
+pub const PROSE_FONT: &str = "Helvetica Neue";
 #[cfg(not(target_os = "macos"))]
-const PROSE_FONT: &str = "DejaVu Sans";
+pub const PROSE_FONT: &str = "DejaVu Sans";
 /// Inline images are fitted into this box (px) and padded vertically.
 const IMG_MAX: (f32, f32) = (640., 240.);
 const IMG_PAD: f32 = 6.;
@@ -22,12 +22,12 @@ const IMG_PAD: f32 = 6.;
 /// A decoded image ready to paint, with its natural size.
 #[derive(Clone)]
 pub struct Img {
-    data: Arc<gpui::RenderImage>,
-    w: f32,
-    h: f32,
+    pub data: Arc<gpui::RenderImage>,
+    pub w: f32,
+    pub h: f32,
 }
 
-fn load_image(path: &std::path::Path) -> Option<Img> {
+pub fn load_image(path: &std::path::Path) -> Option<Img> {
     let mut rgba = image::open(path).ok()?.into_rgba8();
     let (w, h) = rgba.dimensions();
     for p in rgba.chunks_exact_mut(4) {
@@ -158,6 +158,9 @@ fn is_word(c: char) -> bool {
 impl Tab {
     /// `modal`: Vim semantics, where the final newline is not an extra empty line (restored on save).
     pub fn open_with(path: &str, modal: bool) -> std::io::Result<Tab> {
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(std::io::Error::other("not a regular file")); // a FIFO or device would hang the UI
+        }
         let raw = std::fs::read_to_string(path)?;
         let crlf = raw.contains("\r\n");
         let mut text = if crlf { raw.replace("\r\n", "\n") } else { raw };
@@ -271,6 +274,24 @@ impl Tab {
         self.cursor = end;
         self.anchor = None;
         self.want = None;
+    }
+
+    /// Takes over the mark of a `[ ]` that was just flipped in the file, as an undoable edit; false if the text differs.
+    pub fn flip_mark(&mut self, (line, col): (usize, usize), mark: char) -> bool {
+        let around = self.buf.lines.get(line).and_then(|l| l.text.as_bytes().get(col.wrapping_sub(1)..col + 2));
+        if !matches!(around, Some([b'[', _, b']'])) {
+            return false;
+        }
+        let (cursor, want) = (self.cursor, self.want);
+        self.group += 1;
+        self.edit(Pos { line, col }, Pos { line, col: col + 1 }, mark.encode_utf8(&mut [0; 4]));
+        if let Some(e) = self.undo.last_mut() {
+            e.mergeable = false;
+        }
+        self.group += 1;
+        (self.cursor, self.want) = (cursor, want);
+        self.saved_depth = Some(self.undo.len());
+        true
     }
 
     fn insert(&mut self, text: &str) {
@@ -540,9 +561,12 @@ impl Editor {
         self.confirm_close = None;
         match self.tabs.iter().position(|t| t.path == path) {
             Some(i) => {
-                // never clobber unsaved edits with a reload
+                // never clobber unsaved edits with a reload, and keep undo and cursor if the file is unchanged
                 if !self.tabs[i].dirty() {
-                    self.tabs[i] = Tab::open_with(path, self.modal)?;
+                    let new = Tab::open_with(path, self.modal)?;
+                    if new.buf.text() != self.tabs[i].buf.text() {
+                        self.tabs[i] = new;
+                    }
                 }
                 self.active = i;
             }
@@ -552,6 +576,12 @@ impl Editor {
             }
         }
         self.status.clear();
+        Ok(())
+    }
+
+    /// Re-reads tab `i` from disk, dropping its edits.
+    pub fn reload(&mut self, i: usize) -> std::io::Result<()> {
+        self.tabs[i] = Tab::open_with(&self.tabs[i].path, self.modal)?;
         Ok(())
     }
 
