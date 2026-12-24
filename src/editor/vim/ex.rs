@@ -67,7 +67,7 @@ impl Tab {
         let (range, s) = self.ex_range(line.trim_start_matches([' ', ':']));
         let range = range.or(vis);
         let s = s.trim();
-        // the name is all letters, or one other character
+        // the name is all letters, or one other byte (so a non-ASCII sign such as `—` panics here)
         let (cmd, arg) = match s.find(|c: char| !c.is_alphabetic()) {
             Some(i) => s.split_at(i.max(1)),
             None => (s, ""),

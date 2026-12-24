@@ -247,7 +247,7 @@ impl Tab {
         self.partner(Pos { line: p.line, col: i }, open, close, fwd)
     }
 
-    /// The bracket that belongs to the one at `q`.
+    /// The bracket that belongs to the one at `q` (which must be `open` or `close`), searching forwards if `fwd`.
     pub(super) fn partner(&self, mut q: Pos, open: char, close: char, fwd: bool) -> Option<Pos> {
         let mut depth = 0;
         loop {
@@ -345,10 +345,10 @@ impl Tab {
         None
     }
 
-    pub(super) fn search_next(&mut self, reverse: bool, count: usize) -> bool {
+    pub(super) fn search_next(&mut self, reverse: bool, count: usize) {
         let Some((pat, fwd, whole)) = self.vim.last_search.clone() else {
             self.vim.msg = "E35: No previous regular expression".into();
-            return false;
+            return;
         };
         let mut p = self.cursor;
         for _ in 0..count {
@@ -356,11 +356,10 @@ impl Tab {
                 Some(n) => p = n,
                 None => {
                     self.vim.msg = format!("E486: Pattern not found: {pat}");
-                    return false;
+                    return;
                 }
             }
         }
         self.cursor = p;
-        true
     }
 }

@@ -69,7 +69,7 @@ impl Tab {
         self.apply(r, op, Some(c), black, clip);
     }
 
-    /// Applies operator `op` to `r`. `orig` is where the cursor was, if some operators should leave it in that column.
+    /// Applies operator `op` to `r`. On whole lines, `y`, `gu gU g~` and `gc` keep the column of `orig`, where the cursor was.
     pub(super) fn apply(&mut self, r: Range, op: &str, orig: Option<Pos>, black: bool, clip: &mut dyn Clip) {
         let orig_col = orig.map_or(0, |o| o.col);
         match op {

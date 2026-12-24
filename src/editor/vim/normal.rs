@@ -146,9 +146,7 @@ impl Tab {
             ":" => self.open_cmdline(':', cmd.count.map_or(String::new(), |n| format!(".,.+{}", n - 1))),
             "/" => self.open_cmdline('/', String::new()),
             "?" => self.open_cmdline('?', String::new()),
-            t @ ("n" | "N") => {
-                self.search_next(t == "N", n);
-            }
+            t @ ("n" | "N") => self.search_next(t == "N", n),
             t @ ("*" | "#") => {
                 let Some(w) = self.word_under() else { return Some(Res::Bad) };
                 self.vim.last_search = Some((w, t == "*", true));
