@@ -99,3 +99,46 @@ fn ex_search_misc() {
     assert_eq!(run("a b\n", &keys("rz")).0, "z b\n");
     assert_eq!(run("a\n\nb\n", &keys("d}")).0, "\nb\n");
 }
+
+#[test]
+fn text_objects() {
+    for (text, k, want) in [
+        ("one two three\n", "wdiw", "one  three\n"),
+        ("one two three\n", "wdaw", "one three\n"),
+        ("one two\n", "wdaw", "one\n"),
+        ("a.b c\n", "daW", "c\n"),
+        ("x 'a b' y\n", "da'", "x y\n"),
+        ("f(a, (b), c)\n", "fbda(", "f(a, , c)\n"),
+        ("f(a, (b), c)\n", "fcdib", "f()\n"),
+        ("{\n    a\n    b\n}\n", "jdi{", "{\n}\n"),
+        ("a\nb\n\n\nc\n", "dap", "c\n"),
+        ("a\n\nb\nc\n", "Gdip", "a\n\n"),
+        ("one two three\n", "wviwd", "one  three\n"),
+    ] {
+        assert_eq!(run(text, &keys(k)).0, want, "{k} on {text:?}");
+    }
+}
+
+#[test]
+fn case_comment_indent_visual() {
+    for (text, k, want) in [
+        ("one two\n", "gUw", "ONE two\n"),
+        ("One Two\n", "g~~", "oNE tWO\n"),
+        ("ONE\nTWO\nX\n", "2guu", "one\ntwo\nX\n"),
+        ("  a\n\n    b\n", "gcG", "  # a\n\n  #   b\n"),
+        ("# a\n#b\n", "Vjgc", "a\nb\n"),
+        ("      a\n\tb\n", "<j", "  a\nb\n"),
+        ("a b c\n", "vU", "A b c\n"),
+        ("ab\ncd\nef\n", "vjX", "ef\n"),
+        ("a\nb\nc\n", "VjJ", "a b\nc\n"),
+        ("one two\n", "yiwwviwp", "one one\n"),
+        ("abc\n", "2rx", "xxc\n"),
+        ("abc\n", "4rx", "abc\n"),
+        ("a\nb\n", "2cchi<Esc>", "hi\n"),
+        ("  a b\n", "ccx<Esc>", "  x\n"),
+        ("one two three\n", "2cwx<Esc>", "x three\n"),
+        ("a b c d e f g\n", "2d3w", "g\n"),
+    ] {
+        assert_eq!(run(text, &keys(k)).0, want, "{k} on {text:?}");
+    }
+}
