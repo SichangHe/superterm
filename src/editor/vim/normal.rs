@@ -2,6 +2,8 @@
 use super::*;
 
 const DONE: Res = Res::Done(Act::None);
+/// Larger counts are cut to this, which keeps sums with line numbers and page sizes from overflowing.
+pub(super) const MAX_COUNT: usize = 99_999;
 
 /// The keys typed so far, split into their parts: `"_3dw` is the black hole register, the count 3, the name `d` and the rest `w`.
 pub(super) struct Cmd<'a> {
@@ -39,7 +41,7 @@ pub(super) fn read_count(mut p: &[String], mut count: Option<usize>) -> (Option<
         if t.len() != 1 || !t.as_bytes()[0].is_ascii_digit() || (t == "0" && count.is_none()) {
             break;
         }
-        count = Some(count.unwrap_or(0) * 10 + (t.as_bytes()[0] - b'0') as usize);
+        count = Some((count.unwrap_or(0) * 10 + (t.as_bytes()[0] - b'0') as usize).min(MAX_COUNT));
         p = rest;
     }
     (count, p)
@@ -259,7 +261,7 @@ impl Tab {
         }
         let end = self.chars_right(c, n);
         self.edit(c, end, &ch.to_string().repeat(n));
-        self.cursor = Pos { line: c.line, col: end.col - ch.len_utf8() };
+        self.cursor = Pos { line: c.line, col: c.col + ch.len_utf8() * (n - 1) };
         DONE
     }
 
@@ -274,12 +276,16 @@ impl Tab {
         }
     }
 
-    /// `.`
+    /// `.`: ends with the repeated command, also when that is refused here before all its keys are used
+    /// (the rest was typed as text and must not run as commands).
     fn repeat_change(&mut self, clip: &mut dyn Clip) {
         let keys = self.vim.last_change.clone();
         self.vim.replaying = true;
         for k in &keys {
             self.vim_key(k, clip);
+            if self.vim.mode == Mode::Normal && self.vim.pending.is_empty() {
+                break;
+            }
         }
         self.vim.replaying = false;
         self.vim.changed = false;
@@ -307,10 +313,17 @@ impl Tab {
     fn visual_put(&mut self, black: bool, clip: &mut dyn Clip) -> Res {
         let Some((text, line)) = self.reg_get(clip) else { return Res::Bad };
         let r = self.take_selection();
-        let (r_line, r_last) = (r.line, r.b.line);
-        self.apply(r, "d", None, black, clip);
-        let after = (line || !r_line) && self.cursor.col < self.ll(self.cursor.line) && r_last < self.nlines();
-        self.put(&text, line, after, 1);
+        self.yank(&r, black, clip);
+        // whole lines put inside a line split it
+        let splits = line && !r.line;
+        self.edit(r.a, r.b, &if splits { format!("\n{text}\n") } else { text.clone() });
+        self.cursor = if line || r.line {
+            self.first_nb(r.a.line + splits as usize)
+        } else if text.is_empty() || text.contains('\n') {
+            r.a
+        } else {
+            self.back(self.cursor).unwrap_or(r.a)
+        };
         DONE
     }
 

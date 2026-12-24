@@ -175,6 +175,7 @@ impl Tab {
         self.clamp_normal();
     }
 
+    /// Puts the cursor on a character of its line, also when its column came from another line or an older text.
     fn clamp_normal(&mut self) {
         let c = self.cursor;
         let m = self.vim.mode;
@@ -183,6 +184,9 @@ impl Tab {
         }
         if c.col >= self.ll(c.line) {
             self.cursor.col = self.last_col(c.line);
+        }
+        while !self.buf.lines[c.line].text.is_char_boundary(self.cursor.col) {
+            self.cursor.col -= 1;
         }
     }
 }

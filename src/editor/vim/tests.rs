@@ -142,3 +142,99 @@ fn case_comment_indent_visual() {
         assert_eq!(run(text, &keys(k)).0, want, "{k} on {text:?}");
     }
 }
+
+/// Runs cases of (text, keys, text wanted). The wanted texts are what Vim gives, except for `gc`, which it lacks.
+fn check(cases: &[(&str, &str, &str)]) {
+    for (text, k, want) in cases {
+        assert_eq!(run(text, &keys(k)).0, *want, "{k} on {text:?}");
+    }
+}
+
+#[test]
+fn visual_put() {
+    check(&[
+        ("a\nb\nc\n", "yyjVp", "a\na\nc\n"),
+        ("a\nb\nc\n", "yyGVp", "a\nb\na\n"),
+        ("a\nb\n", "yyVGp", "a\n"),
+        ("a\nb\nc\n", "yyjVpGp", "a\na\nc\nb\n"),
+        ("one two x\n", "yiwwviwp", "one one x\n"),
+        ("one two x\n", "yiwwviwpx", "one on x\n"),
+        ("ab cd\nx\n", "yiwjVp", "ab cd\nab\n"),
+        ("a\nxyz\n", "yyjlvp", "a\nx\na\nz\n"),
+        ("ab\ncd\nef\n", "vjygglvjp", "aab\nc\nef\n"),
+    ]);
+}
+
+#[test]
+fn replace_with_wider_character() {
+    check(&[
+        ("abc\n", "réx", "bc\n"),
+        ("日本\n", "raix<Esc>", "xa本\n"),
+        ("日本語\n", "2raix<Esc>", "axa語\n"),
+    ]);
+}
+
+#[test]
+fn refused_key_stops_repeat() {
+    check(&[
+        ("say \"hi\"\nplain text\n", "ci\"x.y<Esc>j.", "say \"x.y\"\nplain text\n"),
+        ("a\nb\nc\n", "2cc.<Esc>j.", ".\nc\n"),
+    ]);
+}
+
+#[test]
+fn cursor_stays_on_a_character() {
+    check(&[
+        ("é\nab\n", "jlgukix<Esc>", "xé\nab\n"),
+        ("x日本\n", "$gccix<Esc>", "# xx日本\n"),
+    ]);
+}
+
+#[test]
+fn non_ascii_command() {
+    check(&[
+        ("a\n", ":—<CR>ix<Esc>", "xa\n"),
+    ]);
+}
+
+#[test]
+fn huge_count() {
+    check(&[
+        ("a\nb\nc\n", "j18446744073709551615dd", "a\n"),
+    ]);
+}
+
+/// Random keys on text with wide characters: no panic, and the cursor stays on a character.
+/// `VIM_FUZZ=SEED,ROUNDS` runs other or more keys.
+#[test]
+fn random_keys_do_not_crash() {
+    const KEYS: &str = "h j k l w b e 0 $ ^ G gg f t ; , % { } d c y x s r . p P J ~ u <C-r> v V o O i a I A g U > < \" _ / ? : n N * # é 日 — ( ) ' <Esc> <Esc> <Esc> <CR> <BS> <Del> <Tab> <C-d> <C-u> <A-j> <A-k> 1 2 3 S D C X Y";
+    let toks: Vec<&str> = KEYS.split(' ').collect();
+    let conf = std::env::var("VIM_FUZZ").unwrap_or("1,300".into());
+    let (seed, rounds) = conf.split_once(',').unwrap();
+    let mut x = seed.parse::<u64>().unwrap().wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut next = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 32) as usize % n
+    };
+    let path = std::env::temp_dir().join(format!("st-vim-fuzz-{}.txt", std::process::id()));
+    for _ in 0..rounds.parse::<usize>().unwrap() {
+        std::fs::write(&path, "é日本 (ab) \"ß\"\n\n  x—y İ z\n\tlast 語\n").unwrap();
+        let mut t = Tab::open_with(path.to_str().unwrap(), true).unwrap();
+        t.path = "/nonexistent/fuzz.txt".into(); // `:w` must write nowhere
+        let (mut clip, mut typed) = (Mem::default(), vec![]);
+        while typed.len() < 60 && t.buf.text().len() < 2000 {
+            let k = toks[next(toks.len())];
+            typed.push(k);
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                t.vim_key(k, &mut clip);
+                t.vim_selection();
+            }));
+            let c = t.cursor;
+            assert!(ok.is_ok() && t.buf.lines.get(c.line).is_some_and(|l| l.text.is_char_boundary(c.col)), "after {}", typed.join(" "));
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}

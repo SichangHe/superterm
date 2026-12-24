@@ -67,9 +67,10 @@ impl Tab {
         let (range, s) = self.ex_range(line.trim_start_matches([' ', ':']));
         let range = range.or(vis);
         let s = s.trim();
-        // the name is all letters, or one other byte (so a non-ASCII sign such as `—` panics here)
+        // the name is all letters, or one other character
         let (cmd, arg) = match s.find(|c: char| !c.is_alphabetic()) {
-            Some(i) => s.split_at(i.max(1)),
+            Some(0) => s.split_at(s.chars().next().map_or(0, char::len_utf8)),
+            Some(i) => s.split_at(i),
             None => (s, ""),
         };
         let bang = arg.starts_with('!');

@@ -21,7 +21,7 @@ impl Tab {
         let (count2, rest) = read_count(cmd.rest, None);
         let count = match (cmd.count, count2) {
             (None, None) => None,
-            (a, b) => Some(a.unwrap_or(1) * b.unwrap_or(1)),
+            (a, b) => Some((a.unwrap_or(1) * b.unwrap_or(1)).min(normal::MAX_COUNT)),
         };
         let Some((t, rest)) = read_name(rest, &["g"]) else { return Res::More };
         let n = count.unwrap_or(1);
@@ -205,7 +205,7 @@ impl Tab {
         self.edit(Pos { line: l, col: 0 }, Pos { line: l, col: self.ll(l) }, new);
     }
 
-    fn yank(&mut self, r: &Range, black: bool, clip: &mut dyn Clip) {
+    pub(super) fn yank(&mut self, r: &Range, black: bool, clip: &mut dyn Clip) {
         if black {
             return;
         }
