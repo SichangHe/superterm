@@ -90,7 +90,8 @@ too; `SUPERTERM_VIM=0` starts plain); the plain mode is the earlier non-modal ed
 - gaps: regex in `/` and `:s` (literal only, smartcase kept), visual block `Ctrl+V` (falls back to char visual), macros `q`/`@`, marks, named registers, `Ctrl+O/I` jumplist, `Ctrl+E/Y` scroll,
   `zz/zt/zb` approximate, `gv`, `R` replace mode, insert `Ctrl+R/N/P`, counts on insert (`3ix`), `{`/`}` and `%` as visual-block, folds, windows/splits (`Ctrl+W` is tab close, not the window prefix),
   `it`/`at` tag objects, dot-repeat of visual-mode commands, search highlighting and incremental search, soft-wrap-aware `gj/gk`, `:s` flags other than `g`, the 300 ms timeout for `<Space><Space>m`
-  is checked at the next key only (a lone space is inserted immediately), mouse drag does not enter visual mode
+  is checked at the next key only (a lone space is inserted immediately), mouse drag does not enter visual mode,
+  `.` replays without pauses, so an inserted `j`, pause, `k` ends the repeated insert there
 
 ## tmux, ssh, Neovim (macOS first)
 Decision: no built-in multiplexer for now. The terminal's job is to be a faithful host for real `ssh`, real `tmux` and Neovim; the
