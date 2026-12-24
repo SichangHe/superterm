@@ -2,7 +2,7 @@
 use super::*;
 
 impl Tab {
-    pub(super) fn cmd_key(&mut self, tok: &str, kind: char, clip: &mut dyn Clip) -> Act {
+    pub(super) fn cmd_key(&mut self, tok: &str, kind: char) -> Act {
         match tok {
             "<Esc>" | "<C-c>" => {
                 self.vim.cmdline.clear();
@@ -16,8 +16,7 @@ impl Tab {
             "<C-u>" => self.vim.cmdline.clear(),
             "<CR>" => {
                 let line = std::mem::take(&mut self.vim.cmdline);
-                let was_visual = self.anchor.is_some();
-                let sel = was_visual.then(|| self.visual_range());
+                let sel = self.anchor.is_some().then(|| self.visual_range());
                 self.to_normal();
                 if kind == ':' {
                     return self.ex(&line, sel.map(|r| (r.a.line, r.b.line)));
@@ -30,51 +29,47 @@ impl Tab {
             t if !t.starts_with('<') => self.vim.cmdline.push_str(t),
             _ => {}
         }
-        let _ = clip;
         Act::None
     }
 
-    fn ex(&mut self, line: &str, vis: Option<(usize, usize)>) -> Act {
-        let line = line.trim_start_matches([' ', ':']);
+    /// A line number, `.` or `$` at the start of `s`, and what follows it.
+    fn ex_address<'a>(&self, s: &'a str) -> Option<(usize, &'a str)> {
         let last = self.nlines() - 1;
-        let cur = self.cursor.line;
-        let mut s = line;
-        let parse_addr = |s: &mut &str| -> Option<usize> {
-            let t = *s;
-            if let Some(r) = t.strip_prefix('.') {
-                *s = r;
-                return Some(cur);
-            }
-            if let Some(r) = t.strip_prefix('$') {
-                *s = r;
-                return Some(last);
-            }
-            let d: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if d.is_empty() {
-                return None;
-            }
-            *s = &t[d.len()..];
-            Some(d.parse::<usize>().unwrap_or(1).saturating_sub(1).min(last))
-        };
-        let mut range = vis;
-        if let Some(r) = s.strip_prefix("'<,'>") {
-            s = r;
-        } else if let Some(r) = s.strip_prefix('%') {
-            s = r;
-            range = Some((0, last));
-        } else if let Some(a) = parse_addr(&mut s) {
-            let b = if let Some(r) = s.strip_prefix(',') {
-                s = r;
-                parse_addr(&mut s).unwrap_or(a)
-            } else {
-                a
-            };
-            range = Some((a.min(b), a.max(b)));
+        if let Some(r) = s.strip_prefix('.') {
+            return Some((self.cursor.line, r));
         }
+        if let Some(r) = s.strip_prefix('$') {
+            return Some((last, r));
+        }
+        let end = run_end(s, 0, |c| c.is_ascii_digit());
+        (end > 0).then(|| (s[..end].parse::<usize>().unwrap_or(1).saturating_sub(1).min(last), &s[end..]))
+    }
+
+    /// The lines a `:` command names (first and last), if any, and the command itself.
+    fn ex_range<'a>(&self, s: &'a str) -> (Option<(usize, usize)>, &'a str) {
+        if let Some(r) = s.strip_prefix("'<,'>") {
+            return (None, r);
+        }
+        if let Some(r) = s.strip_prefix('%') {
+            return (Some((0, self.nlines() - 1)), r);
+        }
+        let Some((a, s)) = self.ex_address(s) else { return (None, s) };
+        let (b, s) = match s.strip_prefix(',') {
+            Some(r) => self.ex_address(r).unwrap_or((a, r)),
+            None => (a, s),
+        };
+        (Some((a.min(b), a.max(b))), s)
+    }
+
+    /// Runs a `:` command; `vis` are the first and last line that were selected.
+    fn ex(&mut self, line: &str, vis: Option<(usize, usize)>) -> Act {
+        let cur = self.cursor.line;
+        let (range, s) = self.ex_range(line.trim_start_matches([' ', ':']));
+        let range = range.or(vis);
         let s = s.trim();
+        // the name is all letters, or one other character
         let (cmd, arg) = match s.find(|c: char| !c.is_alphabetic()) {
-            Some(i) if s[..i].is_empty() => (&s[..1.min(s.len())], &s[1.min(s.len())..]),
-            Some(i) => (&s[..i], &s[i..]),
+            Some(i) => s.split_at(i.max(1)),
             None => (s, ""),
         };
         let bang = arg.starts_with('!');
@@ -89,13 +84,9 @@ impl Tab {
                 self.write_msg();
             }
             "wq" | "x" | "xit" | "exit" | "wqa" | "wqall" | "xa" | "xall" => {
-                if self.write_msg() {
-                    return Act::Quit(true);
-                }
-                return Act::None;
+                return if self.write_msg() { Act::Quit(true) } else { Act::None };
             }
-            "q" | "quit" | "close" | "bd" | "bdelete" | "bw" | "bwipeout" | "clo" => return Act::Quit(bang),
-            "qa" | "qall" | "quita" | "quitall" | "only" => return Act::Quit(bang),
+            "q" | "quit" | "close" | "bd" | "bdelete" | "bw" | "bwipeout" | "clo" | "qa" | "qall" | "quita" | "quitall" | "only" => return Act::Quit(bang),
             "e" | "edit" if bang => return Act::Reload,
             "bn" | "bnext" | "tabn" | "tabnext" => return Act::NextTab(1),
             "bp" | "bprevious" | "bN" | "tabp" | "tabprevious" => return Act::NextTab(-1),
@@ -110,13 +101,12 @@ impl Tab {
                 }
             }
             "d" | "delete" => {
-                if let Some((a, b)) = range.or(Some((cur, cur))) {
-                    self.apply(Range { a: Pos { line: a, col: 0 }, b: Pos { line: b, col: self.ll(b) }, line: true }, "d", None, false, &mut NoClip);
-                }
+                let (a, b) = range.unwrap_or((cur, cur));
+                self.apply(self.lines(a, b), "d", None, false, &mut NoClip);
             }
             "s" | "substitute" => self.substitute(arg, range.unwrap_or((cur, cur))),
             "j" | "join" => {
-                let (a, b) = range.unwrap_or((cur, (cur + 1).min(last)));
+                let (a, b) = range.unwrap_or((cur, (cur + 1).min(self.nlines() - 1)));
                 self.cursor = Pos { line: a, col: 0 };
                 self.join(b.saturating_sub(a).max(1), true);
             }
@@ -168,7 +158,7 @@ impl Tab {
             let new = if global { t.replace(&pat, &rep) } else { t.replacen(&pat, &rep, 1) };
             if new != t {
                 n += t.matches(&pat).count().min(if global { usize::MAX } else { 1 });
-                self.edit(Pos { line: l, col: 0 }, Pos { line: l, col: t.len() }, &new);
+                self.set_line(l, &new);
                 self.cursor = Pos { line: l, col: 0 };
             }
         }

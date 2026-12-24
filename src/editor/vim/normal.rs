@@ -1,6 +1,60 @@
 //! Normal and visual mode commands.
 use super::*;
 
+const DONE: Res = Res::Done(Act::None);
+
+/// The keys typed so far, split into their parts: `"_3dw` is the black hole register, the count 3, the name `d` and the rest `w`.
+pub(super) struct Cmd<'a> {
+    pub name: String,
+    pub rest: &'a [String],
+    pub count: Option<usize>,
+    /// The `"_` register: do not touch the clipboard.
+    pub black: bool,
+}
+
+impl<'a> Cmd<'a> {
+    /// `None` when more keys are needed.
+    fn parse(p: &'a [String]) -> Option<Cmd<'a>> {
+        let (mut rest, mut count, mut black) = (p, None, false);
+        loop {
+            (count, rest) = read_count(rest, count);
+            if rest.first()? != "\"" {
+                break;
+            }
+            black = rest.get(1)? == "_";
+            rest = &rest[2..];
+        }
+        let (name, rest) = read_name(rest, &["g", "z", "[", "]"])?;
+        Some(Cmd { name, rest, count, black })
+    }
+
+    pub fn n(&self) -> usize {
+        self.count.unwrap_or(1)
+    }
+}
+
+/// Reads the digits at the start of `p` as a further part of `count`. A leading `0` is a motion, not a count.
+pub(super) fn read_count(mut p: &[String], mut count: Option<usize>) -> (Option<usize>, &[String]) {
+    while let Some((t, rest)) = p.split_first() {
+        if t.len() != 1 || !t.as_bytes()[0].is_ascii_digit() || (t == "0" && count.is_none()) {
+            break;
+        }
+        count = Some(count.unwrap_or(0) * 10 + (t.as_bytes()[0] - b'0') as usize);
+        p = rest;
+    }
+    (count, p)
+}
+
+/// Reads one key, or two when the first is one of `prefixes` (as in `gg`). `None` when more keys are needed.
+pub(super) fn read_name<'a>(p: &'a [String], prefixes: &[&str]) -> Option<(String, &'a [String])> {
+    let (t, rest) = p.split_first()?;
+    if !prefixes.contains(&t.as_str()) {
+        return Some((t.clone(), rest));
+    }
+    let (t2, rest) = rest.split_first()?;
+    Some((format!("{t}{t2}"), rest))
+}
+
 impl Tab {
     pub(super) fn normal_key(&mut self, tok: &str, clip: &mut dyn Clip) -> Act {
         let mut p = std::mem::take(&mut self.vim.pending);
@@ -11,342 +65,277 @@ impl Tab {
             }
             return Act::None;
         }
-        let res = self.exec(&p, clip);
-        match res {
+        let act = match self.exec(&p, clip) {
             Res::More => {
                 self.vim.pending = p;
-                Act::None
+                return Act::None;
             }
-            Res::Bad => {
-                self.clamp_normal();
-                Act::None
-            }
-            Res::Done(a) => {
-                self.clamp_normal();
-                a
-            }
-        }
+            Res::Bad => Act::None,
+            Res::Done(act) => act,
+        };
+        self.clamp_normal();
+        act
     }
 
     fn exec(&mut self, p: &[String], clip: &mut dyn Clip) -> Res {
-        let vis = self.vim.is_visual();
-        let mut i = 0;
-        let mut count: Option<usize> = None;
-        let mut black = false;
-        loop {
-            let Some(t) = p.get(i) else { return Res::More };
-            if t.len() == 1 && t.as_bytes()[0].is_ascii_digit() && (t != "0" || count.is_some()) {
-                count = Some(count.unwrap_or(0) * 10 + (t.as_bytes()[0] - b'0') as usize);
-                i += 1;
-            } else if t == "\"" {
-                let Some(r) = p.get(i + 1) else { return Res::More };
-                black = r == "_";
-                i += 2;
-            } else {
-                break;
-            }
-        }
-        let mut t = p[i].clone();
-        i += 1;
-        if matches!(t.as_str(), "g" | "z" | "[" | "]") {
-            let Some(n) = p.get(i) else { return Res::More };
-            t = format!("{t}{n}");
-            i += 1;
-        }
-        let n = count.unwrap_or(1);
-        let done = Res::Done(Act::None);
-        match t.as_str() {
-            "d" | "c" | "y" | "<" | ">" | "gu" | "gU" | "g~" | "gc" => {
-                if vis {
-                    let r = self.visual_range();
-                    self.vim.mode = Mode::Normal;
-                    self.anchor = None;
-                    self.apply(r, &t, None, black, clip);
-                    return done;
-                }
-                return self.exec_op(&t, p, i, count, black, clip);
-            }
-            "x" | "<Del>" if vis => return self.vis_op("d", black, clip),
-            "s" if vis => return self.vis_op("c", black, clip),
-            "u" if vis => return self.vis_op("gu", black, clip),
-            "U" if vis => return self.vis_op("gU", black, clip),
-            "~" if vis => return self.vis_op("g~", black, clip),
-            "D" | "X" | "Y" | "C" | "S" | "R" if vis => {
-                self.vim.mode = Mode::VisualLine;
-                return self.vis_op(if t == "Y" { "y" } else if t == "C" || t == "S" || t == "R" { "c" } else { "d" }, black, clip);
-            }
-            "o" | "O" if vis => {
+        let Some(cmd) = Cmd::parse(p) else { return Res::More };
+        let res = if self.vim.is_visual() { self.visual_cmd(&cmd, clip) } else { self.normal_cmd(&cmd, clip) };
+        res.unwrap_or_else(|| self.shared_cmd(&cmd))
+    }
+
+    /// Commands of visual mode only; `None` for any other key.
+    fn visual_cmd(&mut self, cmd: &Cmd, clip: &mut dyn Clip) -> Option<Res> {
+        let black = cmd.black;
+        match cmd.name.as_str() {
+            op @ ("d" | "c" | "y" | "<" | ">" | "gu" | "gU" | "g~" | "gc") => self.visual_op(op, black, clip),
+            "x" | "<Del>" => self.visual_op("d", black, clip),
+            "s" => self.visual_op("c", black, clip),
+            "u" => self.visual_op("gu", black, clip),
+            "U" => self.visual_op("gU", black, clip),
+            "~" => self.visual_op("g~", black, clip),
+            // capitals work on whole lines
+            "D" | "X" => self.visual_lines_op("d", black, clip),
+            "C" | "S" | "R" => self.visual_lines_op("c", black, clip),
+            "Y" => self.visual_lines_op("y", black, clip),
+            "o" | "O" => {
                 let a = self.anchor.unwrap_or(self.cursor);
                 self.anchor = Some(self.cursor);
                 self.cursor = a;
-                return done;
             }
-            "J" if vis => {
+            "J" => {
                 let r = self.visual_range();
                 self.to_normal();
                 self.cursor = Pos { line: r.a.line, col: 0 };
                 self.join((r.b.line - r.a.line).max(1), true);
-                return done;
             }
-            "p" | "P" if vis => {
-                let Some((text, line)) = self.reg_get(clip) else { return Res::Bad };
-                let r = self.visual_range();
-                self.vim.mode = Mode::Normal;
-                self.anchor = None;
-                self.apply(Range { a: r.a, b: r.b, line: r.line }, "d", None, black, clip);
-                self.put(&text, line, !(r.line && !line) && self.cursor.col < self.ll(self.cursor.line) && !(r.b.line >= self.nlines()), 1, r.line, !r.line && r.b.col >= self.ll(self.cursor.line) && self.cursor.col + 1 >= self.ll(self.cursor.line));
-                return done;
+            "p" | "P" => return Some(self.visual_put(black, clip)),
+            // the visual range is kept in the anchor until Enter
+            ":" => self.open_cmdline(':', String::new()),
+            "i" | "a" => return Some(self.select_object(cmd)),
+            _ => return None,
+        }
+        Some(DONE)
+    }
+
+    /// Commands of normal mode only; `None` for any other key.
+    fn normal_cmd(&mut self, cmd: &Cmd, clip: &mut dyn Clip) -> Option<Res> {
+        let (n, black) = (cmd.n(), cmd.black);
+        match cmd.name.as_str() {
+            "d" | "c" | "y" | "<" | ">" | "gu" | "gU" | "g~" | "gc" => return Some(self.exec_op(cmd, clip)),
+            "x" | "<Del>" => self.op_motion("d", "l", n, black, clip),
+            "X" if self.cursor.col == 0 => {}
+            "X" => self.op_motion("d", "h", n, black, clip),
+            "s" if self.ll(self.cursor.line) == 0 => self.enter_insert(),
+            "s" => self.op_motion("c", "l", n, black, clip),
+            "D" => self.op_to_line_end("d", n, black, clip),
+            "C" => self.op_to_line_end("c", n, black, clip),
+            "S" => self.apply(self.lines(self.cursor.line, self.line_down(n)), "c", None, black, clip),
+            "Y" => self.apply(self.lines(self.cursor.line, self.line_down(n)), "y", None, black, clip),
+            t @ ("i" | "a" | "I" | "A" | "o" | "O" | "gI" | "gi") => self.start_insert(t),
+            "r" => return Some(self.replace_chars(cmd)),
+            "~" => self.swap_case_chars(n),
+            "J" => self.join(n.max(2) - 1, true),
+            "gJ" => self.join(n.max(2) - 1, false),
+            t @ ("p" | "P") => {
+                let Some((text, line)) = self.reg_get(clip) else { return Some(Res::Bad) };
+                self.put(&text, line, t == "p", n);
             }
-            ":" if vis => {
-                self.vim.mode = Mode::Cmd(':');
-                self.vim.cmdline.clear();
-                self.vim.pending.clear();
-                // the visual range is kept in the anchor until Enter
-                return done;
+            "u" => (0..n).for_each(|_| self.vim_undo(true)),
+            "<C-r>" => (0..n).for_each(|_| self.vim_undo(false)),
+            "." => self.repeat_change(clip),
+            ":" => self.open_cmdline(':', cmd.count.map_or(String::new(), |n| format!(".,.+{}", n - 1))),
+            "/" => self.open_cmdline('/', String::new()),
+            "?" => self.open_cmdline('?', String::new()),
+            t @ ("n" | "N") => {
+                self.search_next(t == "N", n);
             }
-            "i" | "a" if vis => {
-                let Some(o) = p.get(i) else { return Res::More };
-                return match self.text_object(&t, o) {
-                    Some(r) => {
-                        let end = if r.line { Pos { line: r.b.line, col: 0 } } else { self.back(r.b).unwrap_or(r.b) };
-                        if r.line {
-                            self.vim.mode = Mode::VisualLine;
-                        }
-                        let a = if self.anchor.is_some_and(|a| a != self.cursor) { self.anchor.unwrap() } else { r.a };
-                        self.anchor = Some(a.min(r.a));
-                        self.cursor = end;
-                        done
-                    }
-                    None => Res::Bad,
-                };
+            t @ ("*" | "#") => {
+                let Some(w) = self.word_under() else { return Some(Res::Bad) };
+                self.vim.last_search = Some((w, t == "*", true));
+                self.search_next(false, n);
             }
-            "v" | "V" => {
-                let want = if t == "v" { Mode::Visual } else { Mode::VisualLine };
-                if self.vim.mode == want {
-                    self.to_normal();
-                } else {
-                    self.vim.mode = want;
-                    self.anchor.get_or_insert(self.cursor);
-                }
-                return done;
-            }
+            "<A-j>" => self.move_line(true),
+            "<A-k>" => self.move_line(false),
+            "]b" => return Some(Res::Done(Act::NextTab(1))),
+            "[b" => return Some(Res::Done(Act::NextTab(-1))),
+            "ZZ" => return Some(Res::Done(if self.write_msg() { Act::Quit(true) } else { Act::None })),
+            "ZQ" => return Some(Res::Done(Act::Quit(true))),
+            t @ ("zz" | "zt" | "zb") => self.scroll_cursor_to(t),
+            _ => return None,
+        }
+        Some(DONE)
+    }
+
+    /// Commands that normal and visual mode share: switching visual mode, and moving the cursor (which extends the selection).
+    fn shared_cmd(&mut self, cmd: &Cmd) -> Res {
+        match cmd.name.as_str() {
+            "v" => self.toggle_visual(Mode::Visual),
+            "V" => self.toggle_visual(Mode::VisualLine),
             "<C-v>" => {
                 self.vim.mode = Mode::Visual;
                 self.anchor.get_or_insert(self.cursor);
                 self.vim.msg = "visual block mode is not supported; using visual".into();
-                return done;
             }
-            "gv" => return done,
-            _ => {}
+            "gv" => {}
+            "<C-d>" => self.scroll_lines(true, self.vim.page.max(2) / 2 * cmd.n()),
+            "<C-u>" => self.scroll_lines(false, self.vim.page.max(2) / 2 * cmd.n()),
+            "<C-f>" | "<PageDown>" => self.scroll_lines(true, self.vim.page.saturating_sub(2).max(1) * cmd.n()),
+            "<C-b>" | "<PageUp>" => self.scroll_lines(false, self.vim.page.saturating_sub(2).max(1) * cmd.n()),
+            t => match self.motion(t, cmd.rest, cmd.count, false) {
+                M::More => return Res::More,
+                M::Bad => return Res::Bad,
+                M::Ok(m) => {
+                    self.cursor = m.to;
+                    if !m.keep_want {
+                        self.want = None;
+                    }
+                }
+            },
         }
-        if !vis {
-            match t.as_str() {
-                "x" | "<Del>" | "X" | "D" | "C" | "s" | "S" | "Y" => {
-                    let c = self.cursor;
-                    let len = self.ll(c.line);
-                    return match t.as_str() {
-                        "x" | "<Del>" => {
-                            self.op_motion("d", "l", n, black, clip);
-                            done
-                        }
-                        "X" => {
-                            if c.col > 0 {
-                                self.op_motion("d", "h", n, black, clip);
-                            }
-                            done
-                        }
-                        "s" => {
-                            if len == 0 {
-                                self.enter_insert();
-                            } else {
-                                self.op_motion("c", "l", n, black, clip);
-                            }
-                            done
-                        }
-                        "D" | "C" => {
-                            let b = if n > 1 { Pos { line: (c.line + n - 1).min(self.nlines() - 1), col: 0 } } else { c };
-                            let b = Pos { line: b.line, col: self.ll(b.line) };
-                            self.apply(Range { a: c, b, line: false }, if t == "D" { "d" } else { "c" }, None, black, clip);
-                            done
-                        }
-                        "S" => {
-                            let l1 = (c.line + n - 1).min(self.nlines() - 1);
-                            self.apply(Range { a: Pos { line: c.line, col: 0 }, b: Pos { line: l1, col: 0 }, line: true }, "c", None, black, clip);
-                            done
-                        }
-                        _ => {
-                            let l1 = (c.line + n - 1).min(self.nlines() - 1);
-                            self.apply(Range { a: Pos { line: c.line, col: 0 }, b: Pos { line: l1, col: 0 }, line: true }, "y", None, black, clip);
-                            done
-                        }
-                    };
-                }
-                "i" | "a" | "I" | "A" | "o" | "O" | "gI" | "gi" => {
-                    let c = self.cursor;
-                    let len = self.ll(c.line);
-                    match t.as_str() {
-                        "a" if len > 0 => self.cursor.col = c.col + self.buf.lines[c.line].text[c.col..].chars().next().map_or(0, |x| x.len_utf8()),
-                        "I" => self.cursor = self.first_nb(c.line),
-                        "gI" => self.cursor.col = 0,
-                        "A" => self.cursor.col = len,
-                        "o" | "O" => {
-                            let ind = self.indent_of(c.line);
-                            let at = if t == "o" { Pos { line: c.line, col: len } } else { Pos { line: c.line, col: 0 } };
-                            let text = if t == "o" { format!("\n{ind}") } else { format!("{ind}\n") };
-                            self.edit(at, at, &text);
-                            self.cursor = Pos { line: if t == "o" { c.line + 1 } else { c.line }, col: ind.len() };
-                        }
-                        _ => {}
-                    }
-                    self.enter_insert();
-                    return done;
-                }
-                "r" => {
-                    let Some(ch) = p.get(i) else { return Res::More };
-                    let Some(ch) = ch.chars().next().filter(|_| !ch.starts_with('<') || ch == "<") else { return Res::Bad };
-                    let c = self.cursor;
-                    let txt = &self.buf.lines[c.line].text;
-                    if txt[c.col..].chars().count() < n {
-                        return Res::Bad;
-                    }
-                    let end = txt[c.col..].char_indices().nth(n).map_or(txt.len(), |(i, _)| c.col + i);
-                    self.edit(c, Pos { line: c.line, col: end }, &ch.to_string().repeat(n));
-                    self.cursor = Pos { line: c.line, col: end - ch.len_utf8() };
-                    return done;
-                }
-                "~" => {
-                    let c = self.cursor;
-                    let txt = self.buf.lines[c.line].text.clone();
-                    if c.col < txt.len() {
-                        let end = txt[c.col..].char_indices().nth(n).map_or(txt.len(), |(i, _)| c.col + i);
-                        let sw = swap_case(&txt[c.col..end]);
-                        self.edit(Pos { line: c.line, col: c.col }, Pos { line: c.line, col: end }, &sw);
-                        self.cursor = Pos { line: c.line, col: end };
-                    }
-                    return done;
-                }
-                "J" | "gJ" => {
-                    self.join(n.max(2) - 1, t == "J");
-                    return done;
-                }
-                "p" | "P" => {
-                    let Some((text, line)) = self.reg_get(clip) else { return Res::Bad };
-                    self.put(&text, line, t == "p", n, false, false);
-                    return done;
-                }
-                "u" => {
-                    for _ in 0..n {
-                        self.vim_undo(true);
-                    }
-                    return done;
-                }
-                "<C-r>" => {
-                    for _ in 0..n {
-                        self.vim_undo(false);
-                    }
-                    return done;
-                }
-                "." => {
-                    let keys = self.vim.last_change.clone();
-                    self.vim.replaying = true;
-                    for k in &keys {
-                        self.vim_key(k, clip);
-                    }
-                    self.vim.replaying = false;
-                    self.vim.changed = false;
-                    return done;
-                }
-                ":" => {
-                    self.vim.mode = Mode::Cmd(':');
-                    self.vim.cmdline = if count.is_some() { format!(".,.+{}", n - 1) } else { String::new() };
-                    return done;
-                }
-                "/" | "?" => {
-                    self.vim.mode = Mode::Cmd(t.chars().next().unwrap());
-                    self.vim.cmdline.clear();
-                    return done;
-                }
-                "n" | "N" => {
-                    self.search_next(t == "N", n);
-                    return done;
-                }
-                "*" | "#" => {
-                    let Some(w) = self.word_under() else { return Res::Bad };
-                    self.vim.last_search = Some((w, t == "*", true));
-                    self.search_next(false, n);
-                    return done;
-                }
-                "<A-j>" | "<A-k>" => {
-                    self.move_line(t == "<A-j>");
-                    return done;
-                }
-                "]b" | "<Tab>" if t == "]b" => return Res::Done(Act::NextTab(1)),
-                "[b" => return Res::Done(Act::NextTab(-1)),
-                "ZZ" => return Res::Done(if self.write_msg() { Act::Quit(true) } else { Act::None }),
-                "ZQ" => return Res::Done(Act::Quit(true)),
-                "zz" | "zt" | "zb" => {
-                    let y = self.y_of(self.cursor.line);
-                    let h = self.view_h;
-                    self.scroll = match t.as_str() {
-                        "zt" => y,
-                        "zz" => y - h / 2.,
-                        _ => y + self.line_h(self.cursor.line) - h,
-                    }
-                    .max(0.);
-                    return done;
-                }
-                "<Space>" => {}
-                _ => {}
-            }
-        }
-        // plain motion (moves cursor; in visual mode extends)
-        if t == "<C-d>" || t == "<C-u>" || t == "<C-f>" || t == "<C-b>" || t == "<PageDown>" || t == "<PageUp>" {
-            let page = self.vim.page.max(2);
-            let d = match t.as_str() {
-                "<C-d>" => page / 2,
-                "<C-u>" => page / 2,
-                _ => page.saturating_sub(2).max(1),
-            } * count.unwrap_or(1);
-            let down = matches!(t.as_str(), "<C-d>" | "<C-f>" | "<PageDown>");
-            let l = if down { (self.cursor.line + d).min(self.nlines() - 1) } else { self.cursor.line.saturating_sub(d) };
-            self.cursor = self.first_nb(l);
-            self.want = None;
-            return done;
-        }
-        let mut j = i;
-        match self.motion(&t, p, &mut j, count, false) {
-            M::More => Res::More,
-            M::Bad => Res::Bad,
-            M::Ok(m) => {
-                self.cursor = m.to;
-                if !m.keep_want {
-                    self.want = None;
-                }
-                done
-            }
+        DONE
+    }
+
+    fn toggle_visual(&mut self, want: Mode) {
+        if self.vim.mode == want {
+            self.to_normal();
+        } else {
+            self.vim.mode = want;
+            self.anchor.get_or_insert(self.cursor);
         }
     }
 
-    fn vis_op(&mut self, op: &str, black: bool, clip: &mut dyn Clip) -> Res {
+    fn scroll_lines(&mut self, down: bool, d: usize) {
+        let l = if down { (self.cursor.line + d).min(self.nlines() - 1) } else { self.cursor.line.saturating_sub(d) };
+        self.cursor = self.first_nb(l);
+        self.want = None;
+    }
+
+    /// `zt`, `zz`, `zb`: scrolls so that the cursor line is at the top, middle or bottom.
+    fn scroll_cursor_to(&mut self, t: &str) {
+        let y = self.y_of(self.cursor.line);
+        let h = self.view_h;
+        self.scroll = match t {
+            "zt" => y,
+            "zz" => y - h / 2.,
+            _ => y + self.line_h(self.cursor.line) - h,
+        }
+        .max(0.);
+    }
+
+    fn open_cmdline(&mut self, kind: char, text: String) {
+        self.vim.mode = Mode::Cmd(kind);
+        self.vim.cmdline = text;
+    }
+
+    fn start_insert(&mut self, t: &str) {
+        let c = self.cursor;
+        match t {
+            "a" => self.cursor.col += self.char_len(c),
+            "I" => self.cursor = self.first_nb(c.line),
+            "gI" => self.cursor.col = 0,
+            "A" => self.cursor.col = self.ll(c.line),
+            "o" => {
+                let ind = self.indent_of(c.line);
+                let at = Pos { line: c.line, col: self.ll(c.line) };
+                self.edit(at, at, &format!("\n{ind}"));
+                self.cursor = Pos { line: c.line + 1, col: ind.len() };
+            }
+            "O" => {
+                let ind = self.indent_of(c.line);
+                let at = Pos { line: c.line, col: 0 };
+                self.edit(at, at, &format!("{ind}\n"));
+                self.cursor = Pos { line: c.line, col: ind.len() };
+            }
+            _ => {}
+        }
+        self.enter_insert();
+    }
+
+    /// `r`
+    fn replace_chars(&mut self, cmd: &Cmd) -> Res {
+        let Some(key) = cmd.rest.first() else { return Res::More };
+        let Some(ch) = key.chars().next().filter(|_| !key.starts_with('<') || key == "<") else { return Res::Bad };
+        let (c, n) = (self.cursor, cmd.n());
+        if self.buf.lines[c.line].text[c.col..].chars().count() < n {
+            return Res::Bad;
+        }
+        let end = self.chars_right(c, n);
+        self.edit(c, end, &ch.to_string().repeat(n));
+        self.cursor = Pos { line: c.line, col: end.col - ch.len_utf8() };
+        DONE
+    }
+
+    /// `~`
+    fn swap_case_chars(&mut self, n: usize) {
+        let c = self.cursor;
+        if c.col < self.ll(c.line) {
+            let end = self.chars_right(c, n);
+            let swapped = swap_case(&self.buf.lines[c.line].text[c.col..end.col]);
+            self.edit(c, end, &swapped);
+            self.cursor = end;
+        }
+    }
+
+    /// `.`
+    fn repeat_change(&mut self, clip: &mut dyn Clip) {
+        let keys = self.vim.last_change.clone();
+        self.vim.replaying = true;
+        for k in &keys {
+            self.vim_key(k, clip);
+        }
+        self.vim.replaying = false;
+        self.vim.changed = false;
+    }
+
+    /// Returns to normal mode and gives the range that was selected.
+    fn take_selection(&mut self) -> Range {
         let r = self.visual_range();
         self.vim.mode = Mode::Normal;
         self.anchor = None;
+        r
+    }
+
+    fn visual_op(&mut self, op: &str, black: bool, clip: &mut dyn Clip) {
+        let r = self.take_selection();
         self.apply(r, op, None, black, clip);
-        Res::Done(Act::None)
+    }
+
+    fn visual_lines_op(&mut self, op: &str, black: bool, clip: &mut dyn Clip) {
+        self.vim.mode = Mode::VisualLine;
+        self.visual_op(op, black, clip);
+    }
+
+    /// `p` in visual mode: replaces the selection with the register.
+    fn visual_put(&mut self, black: bool, clip: &mut dyn Clip) -> Res {
+        let Some((text, line)) = self.reg_get(clip) else { return Res::Bad };
+        let r = self.take_selection();
+        let (r_line, r_last) = (r.line, r.b.line);
+        self.apply(r, "d", None, black, clip);
+        let after = (line || !r_line) && self.cursor.col < self.ll(self.cursor.line) && r_last < self.nlines();
+        self.put(&text, line, after, 1);
+        DONE
+    }
+
+    /// `i` or `a` and a text object in visual mode: extends the selection over it.
+    fn select_object(&mut self, cmd: &Cmd) -> Res {
+        let Some(o) = cmd.rest.first() else { return Res::More };
+        let Some(r) = self.text_object(&cmd.name, o) else { return Res::Bad };
+        self.anchor = Some(self.anchor.filter(|a| *a != self.cursor).map_or(r.a, |a| a.min(r.a)));
+        if r.line {
+            self.vim.mode = Mode::VisualLine;
+            self.cursor = Pos { line: r.b.line, col: 0 };
+        } else {
+            self.cursor = self.back(r.b).unwrap_or(r.b);
+        }
+        DONE
     }
 
     pub(super) fn visual_range(&self) -> Range {
         let anc = self.anchor.unwrap_or(self.cursor);
         let (lo, hi) = (anc.min(self.cursor), anc.max(self.cursor));
         if self.vim.mode == Mode::VisualLine {
-            return Range { a: Pos { line: lo.line, col: 0 }, b: Pos { line: hi.line, col: self.ll(hi.line) }, line: true };
+            return self.lines(lo.line, hi.line);
         }
-        let t = &self.buf.lines[hi.line].text;
-        let b = match t[hi.col..].chars().next() {
-            Some(c) => Pos { line: hi.line, col: hi.col + c.len_utf8() },
-            None if hi.line + 1 < self.buf.lines.len() => Pos { line: hi.line + 1, col: 0 },
-            None => hi,
-        };
-        Range { a: lo, b, line: false }
+        Range { a: lo, b: self.fwd(hi).unwrap_or(hi), line: false }
     }
 }

@@ -2,7 +2,7 @@
 use super::*;
 
 impl Tab {
-    pub(super) fn motion(&mut self, t: &str, p: &[String], i: &mut usize, count: Option<usize>, op: bool) -> M {
+    pub(super) fn motion(&mut self, t: &str, rest: &[String], count: Option<usize>, op: bool) -> M {
         let c = self.cursor;
         let n = count.unwrap_or(1);
         let mo = |to: Pos, incl: bool, line: bool| M::Ok(Mo { to, incl, line, keep_want: false });
@@ -47,24 +47,21 @@ impl Tab {
                 M::Ok(Mo { to: Pos { line: nl, col }, incl: false, line: true, keep_want: true })
             }
             "0" | "<Home>" => mo(Pos { line: c.line, col: 0 }, false, false),
-            "^" | "_" => mo(self.first_nb((c.line + n - 1).min(last)), false, t == "_" && false),
+            "^" | "_" => mo(self.first_nb(self.line_down(n)), false, false),
             "$" | "<End>" => {
-                let l = (c.line + n - 1).min(last);
+                let l = self.line_down(n);
                 self.want = Some(usize::MAX);
                 M::Ok(Mo { to: Pos { line: l, col: if op { self.ll(l) } else { self.last_col(l) } }, incl: false, line: false, keep_want: true })
             }
             "g_" => {
-                let l = (c.line + n - 1).min(last);
+                let l = self.line_down(n);
                 let tx = &self.buf.lines[l].text;
                 let e = tx.trim_end().len();
                 mo(Pos { line: l, col: tx[..e].char_indices().next_back().map_or(0, |(i, _)| i) }, true, false)
             }
             "w" | "W" => {
                 let big = t == "W";
-                let mut q = c;
-                for _ in 0..n {
-                    q = self.w_fwd(q, big);
-                }
+                let mut q = (0..n).fold(c, |q, _| self.w_fwd(q, big));
                 if op && q.line > c.line && self.buf.lines[q.line].text[..q.col].trim().is_empty() {
                     q = Pos { line: q.line - 1, col: self.ll(q.line - 1) };
                 }
@@ -74,24 +71,15 @@ impl Tab {
                 mo(q, false, false)
             }
             "b" | "B" => {
-                let mut q = c;
-                for _ in 0..n {
-                    q = self.b_back(q, t == "B");
-                }
+                let q = (0..n).fold(c, |q, _| self.b_back(q, t == "B"));
                 if q == c { M::Bad } else { mo(q, false, false) }
             }
             "e" | "E" => {
-                let mut q = c;
-                for _ in 0..n {
-                    q = self.e_fwd(q, t == "E");
-                }
+                let q = (0..n).fold(c, |q, _| self.e_fwd(q, t == "E"));
                 mo(q, true, false)
             }
             "ge" | "gE" => {
-                let mut q = c;
-                for _ in 0..n {
-                    q = self.ge_back(q, t == "gE");
-                }
+                let q = (0..n).fold(c, |q, _| self.ge_back(q, t == "gE"));
                 mo(q, true, false)
             }
             "gg" => mo(self.first_nb(count.map_or(0, |n| (n - 1).min(last))), false, true),
@@ -100,10 +88,7 @@ impl Tab {
             "L" => mo(self.first_nb(self.vim.bottom.saturating_sub(n - 1).min(last)), false, true),
             "M" => mo(self.first_nb(((self.vim.top + self.vim.bottom.min(last)) / 2).min(last)), false, true),
             "}" | "{" => {
-                let mut q = c;
-                for _ in 0..n {
-                    q = self.paragraph(q.line, t == "}");
-                }
+                let q = (0..n).fold(c, |q, _| self.paragraph(q.line, t == "}"));
                 mo(q, false, false)
             }
             "%" => match self.matching(c) {
@@ -111,12 +96,11 @@ impl Tab {
                 None => M::Bad,
             },
             "f" | "F" | "t" | "T" => {
-                let Some(ch) = p.get(*i) else { return M::More };
-                *i += 1;
-                let Some(ch) = ch.chars().next() else { return M::Bad };
-                self.vim.last_find = Some((t.chars().next().unwrap(), ch));
-                match self.find_char(t.chars().next().unwrap(), ch, n) {
-                    Some(q) => mo(q, matches!(t, "f" | "t"), false),
+                let Some(ch) = rest.first() else { return M::More };
+                let (Some(kind), Some(ch)) = (t.chars().next(), ch.chars().next()) else { return M::Bad };
+                self.vim.last_find = Some((kind, ch));
+                match self.find_char(kind, ch, n) {
+                    Some(q) => mo(q, matches!(kind, 'f' | 't'), false),
                     None => M::Bad,
                 }
             }
@@ -128,7 +112,6 @@ impl Tab {
                     None => M::Bad,
                 }
             }
-            "n" | "N" | "*" | "#" if op => M::Bad,
             _ => M::Bad,
         }
     }
@@ -212,7 +195,7 @@ impl Tab {
     }
 
     /// `cw` behaves like `ce` (does not eat the whitespace after the word).
-    pub(super) fn cw_motion(&self, c: Pos, n: usize, big: bool, m: Mo) -> Mo {
+    pub(super) fn cw_motion(&self, c: Pos, n: usize, big: bool) -> Mo {
         let mut p = c;
         for k in 0..n {
             let c0 = self.cls_at(p, big);
@@ -224,7 +207,6 @@ impl Tab {
                 }
             }
         }
-        let _ = m;
         Mo { to: p, incl: true, line: false, keep_want: false }
     }
 
@@ -262,12 +244,16 @@ impl Tab {
             ']' => ('[', ']', false),
             _ => ('{', '}', false),
         };
-        let mut q = Pos { line: p.line, col: i };
-        let mut depth = 0i32;
+        self.partner(Pos { line: p.line, col: i }, open, close, fwd)
+    }
+
+    /// The bracket that belongs to the one at `q`.
+    pub(super) fn partner(&self, mut q: Pos, open: char, close: char, fwd: bool) -> Option<Pos> {
+        let mut depth = 0;
         loop {
             match self.ch_at(q) {
-                Some(x) if x == open => depth += if fwd { 1 } else { -1 },
-                Some(x) if x == close => depth += if fwd { -1 } else { 1 },
+                Some(x) if x == open => depth += 1,
+                Some(x) if x == close => depth -= 1,
                 _ => {}
             }
             if depth == 0 {
@@ -298,7 +284,7 @@ impl Tab {
             'T' => col + ch.len_utf8(),
             _ => col,
         };
-        Some(Pos { line: c_line(self), col })
+        Some(Pos { line: self.cursor.line, col })
     }
 
     fn find_pat(&self, pat: &str, from: Pos, fwd: bool, whole: bool) -> Option<Pos> {
@@ -345,8 +331,7 @@ impl Tab {
         } else {
             for k in 0..=n {
                 let l = (from.line + n - k % n) % n;
-                let (hi, ok) = if k == 0 { (from.col.checked_sub(1), true) } else { (Some(usize::MAX), true) };
-                let _ = ok;
+                let hi = if k == 0 { from.col.checked_sub(1) } else { Some(usize::MAX) };
                 if let Some(hi) = hi {
                     if let Some(c) = hit(l, 0, hi, true) {
                         if k == n && c <= from.col {
@@ -378,8 +363,4 @@ impl Tab {
         self.cursor = p;
         true
     }
-}
-
-fn c_line(t: &Tab) -> usize {
-    t.cursor.line
 }

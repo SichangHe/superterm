@@ -15,7 +15,7 @@ impl Tab {
         self.to_normal();
     }
 
-    pub(super) fn insert_key(&mut self, tok: &str, clip: &mut dyn Clip) -> Act {
+    pub(super) fn insert_key(&mut self, tok: &str) -> Act {
         let now = Instant::now();
         self.vim.recent.retain(|(_, t)| now.duration_since(*t) < Duration::from_millis(300));
         let prev: Vec<String> = self.vim.recent.iter().map(|(k, _)| k.clone()).collect();
@@ -104,7 +104,6 @@ impl Tab {
             }
             "<C-r>" | "<C-o>" | "<C-n>" | "<C-p>" => {}
             _ => {
-                let _ = clip;
                 if !tok.starts_with('<') || tok == "<" {
                     self.insert_at_cursor(tok);
                 }

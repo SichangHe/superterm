@@ -15,7 +15,8 @@ mod operator;
 mod text;
 #[cfg(test)]
 mod tests;
-use text::{cls, swap_case};
+use normal::{Cmd, read_count, read_name};
+use text::{cls, run_end, run_start, swap_case};
 
 pub trait Clip {
     fn read(&mut self) -> Option<String>;
@@ -148,8 +149,8 @@ impl Tab {
             self.group += 1;
         }
         let act = match self.vim.mode {
-            Mode::Insert => self.insert_key(tok, clip),
-            Mode::Cmd(k) => self.cmd_key(tok, k, clip),
+            Mode::Insert => self.insert_key(tok),
+            Mode::Cmd(k) => self.cmd_key(tok, k),
             _ => self.normal_key(tok, clip),
         };
         if !replay && self.vim.rec {

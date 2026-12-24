@@ -66,14 +66,14 @@
   table cells past 64 per row are dropped
 
 ## Modal editing (LazyVim setup)
-Source of truth is the maintainer's `~/.config/nvim` (LazyVim + `lua/config/{keymaps,options}.lua`, `general_options.lua`). `src/editor/vim.rs` (child module of
+Source of truth is the maintainer's `~/.config/nvim` (LazyVim + `lua/config/{keymaps,options}.lua`, `general_options.lua`). `src/editor/vim.rs` and `src/editor/vim/` (child module of
 `editor`, works on `Tab` internals) is a key-token state machine: `Editor::key` turns a `KeyDownEvent` into a token (`x`, `<Esc>`, `<C-r>`, `<A-j>`), `Tab::vim_key`
 interprets it. Clipboard goes through the `Clip` trait, so `cargo test` unit-tests the logic without a window. `F7` toggles modal/plain editing (`:set novim` / `:set vim`
 too; `SUPERTERM_VIM=0` starts plain); the plain mode is the earlier non-modal editor and keeps its own playtest.
 - buffer: in modal mode the final newline is not an extra empty line (`Tab::eol`, restored on save, like `fixendofline` off)
 - undo: edits carry a `group`; every normal-mode command starts a new group and `u`/`Ctrl+R` revert/replay a whole group (an insert session is one undo step)
 - `.` repeat: the tokens of the last normal-mode command that changed text (including typed insert text) are replayed; commands started in visual mode are not recorded
-- covered (unit tests in `vim.rs`, end-to-end `scripts/playtest.sh` "modal editing" section driving real X key events and checking saved files):
+- covered (unit tests in `vim/tests.rs`, end-to-end `scripts/playtest.sh` "modal editing" section driving real X key events and checking saved files):
   - modes: normal, insert, visual `v`, visual line `V`, `:`/`/`/`?` command line; status text shows `-- INSERT --`, pending keys, messages; block cursor (normal/visual), bar (insert)
   - motions: `h j k l w W b B e E ge gE 0 ^ $ g_ gg G {N}G { } % f F t T ; , H M L n N * #`, `Ctrl+D/U/F/B`, counts, `+ - <CR>`, `gj gk`(= `j k`, no soft wrap)
   - operators: `d c y > < gu gU g~ gc` (+ doubled forms `dd cc yy >> << guu g~~ gcc`), `D C Y x X s S r ~ J gJ p P o O i a I A gI`, `cw` as `ce`, `dw` stops at line end, exclusive-to-linewise rule

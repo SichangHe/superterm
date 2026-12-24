@@ -4,202 +4,108 @@ use super::*;
 impl Tab {
     /// Runs `op` over motion `mo` repeated `n` times from the cursor (for `x`, `X`, `s`).
     pub(super) fn op_motion(&mut self, op: &str, mo: &str, n: usize, black: bool, clip: &mut dyn Clip) {
-        let p = [mo.to_string()];
-        let mut i = 1;
-        if let M::Ok(m) = self.motion(mo, &p, &mut i, Some(n), true) {
-            self.finish_op(op, m, None, black, clip);
+        if let M::Ok(m) = self.motion(mo, &[], Some(n), true) {
+            self.finish_op(op, m, black, clip);
         }
     }
 
-    pub(super) fn exec_op(&mut self, op: &str, p: &[String], mut i: usize, count: Option<usize>, black: bool, clip: &mut dyn Clip) -> Res {
-        let mut c2: Option<usize> = None;
-        while let Some(t) = p.get(i) {
-            if t.len() == 1 && t.as_bytes()[0].is_ascii_digit() && (t != "0" || c2.is_some()) {
-                c2 = Some(c2.unwrap_or(0) * 10 + (t.as_bytes()[0] - b'0') as usize);
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        let count = match (count, c2) {
+    /// Runs `op` from the cursor to the end of the line, or of the last of `n` lines (for `D`, `C`).
+    pub(super) fn op_to_line_end(&mut self, op: &str, n: usize, black: bool, clip: &mut dyn Clip) {
+        let line = self.line_down(n);
+        self.apply(Range { a: self.cursor, b: Pos { line, col: self.ll(line) }, line: false }, op, None, black, clip);
+    }
+
+    /// An operator in normal mode, followed by itself (`dd`), a text object or a motion.
+    pub(super) fn exec_op(&mut self, cmd: &Cmd, clip: &mut dyn Clip) -> Res {
+        let (op, black) = (cmd.name.as_str(), cmd.black);
+        let (count2, rest) = read_count(cmd.rest, None);
+        let count = match (cmd.count, count2) {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(1) * b.unwrap_or(1)),
         };
-        let Some(t) = p.get(i) else { return Res::More };
-        let mut t = t.clone();
-        i += 1;
-        if t == "g" {
-            let Some(n) = p.get(i) else { return Res::More };
-            t = format!("g{n}");
-            i += 1;
-        }
+        let Some((t, rest)) = read_name(rest, &["g"]) else { return Res::More };
         let n = count.unwrap_or(1);
         let c = self.cursor;
-        let same = t == op || t == format!("g{op}") && op.len() == 1 || (op.len() == 2 && t == op[1..]) || (op.len() == 2 && t == op);
+        // `dd`, `dgd`; `gUgU`, `gUU`
+        let same = t == op || if op.len() == 1 { t == format!("g{op}") } else { t == op[1..] };
         if same {
-            if c.line + n > self.nlines() && n > 1 && c.line + 1 == self.nlines() {
+            if n > 1 && c.line + 1 == self.nlines() {
                 return Res::Bad;
             }
-            let l1 = (c.line + n - 1).min(self.nlines() - 1);
-            self.apply(Range { a: Pos { line: c.line, col: 0 }, b: Pos { line: l1, col: self.ll(l1) }, line: true }, op, Some(c), black, clip);
+            self.apply(self.lines(c.line, self.line_down(n)), op, Some(c), black, clip);
             return Res::Done(Act::None);
         }
         if t == "i" || t == "a" {
-            let Some(o) = p.get(i) else { return Res::More };
-            return match self.text_object(&t, o) {
-                Some(r) => {
-                    self.apply(r, op, None, black, clip);
-                    Res::Done(Act::None)
-                }
-                None => Res::Bad,
-            };
+            let Some(o) = rest.first() else { return Res::More };
+            let Some(r) = self.text_object(&t, o) else { return Res::Bad };
+            self.apply(r, op, None, black, clip);
+            return Res::Done(Act::None);
         }
-        match self.motion(&t, p, &mut i, count, true) {
-            M::More => Res::More,
-            M::Bad => Res::Bad,
-            M::Ok(m) => {
-                let wch = (t == "w" || t == "W") && op == "c" && self.cls_at(c, t == "W") != 1;
-                let m = if wch { self.cw_motion(c, n, t == "W", m) } else { m };
-                self.finish_op(op, m, Some(c), black, clip);
-                Res::Done(Act::None)
-            }
+        let mut m = match self.motion(&t, rest, count, true) {
+            M::More => return Res::More,
+            M::Bad => return Res::Bad,
+            M::Ok(m) => m,
+        };
+        if op == "c" && (t == "w" || t == "W") && self.cls_at(c, t == "W") != 1 {
+            m = self.cw_motion(c, n, t == "W");
         }
+        self.finish_op(op, m, black, clip);
+        Res::Done(Act::None)
     }
 
-    fn finish_op(&mut self, op: &str, m: Mo, from: Option<Pos>, black: bool, clip: &mut dyn Clip) {
-        let c = from.unwrap_or(self.cursor);
+    /// Applies `op` from the cursor to where the motion `m` leads.
+    fn finish_op(&mut self, op: &str, m: Mo, black: bool, clip: &mut dyn Clip) {
+        let c = self.cursor;
         let (a, mut b) = (c.min(m.to), c.max(m.to));
-        if m.line {
-            let (la, lb) = (a.line, b.line);
-            self.apply(Range { a: Pos { line: la, col: 0 }, b: Pos { line: lb, col: self.ll(lb) }, line: true }, op, Some(c), black, clip);
-            return;
-        }
-        if m.incl {
+        let mut line = m.line;
+        if !line && m.incl {
             b = self.fwd(b).filter(|x| x.line == b.line).unwrap_or(b);
-            if self.ch_at(b) == Some('\n') && self.ll(b.line) == b.col && b.col > 0 {
-                // inclusive up to the last char of the line
-            }
-        } else if b.col == 0 && b.line > a.line {
+        } else if !line && b.col == 0 && b.line > a.line {
             // exclusive motion ending at column 0: stop at the end of the previous line (:help exclusive)
             b = Pos { line: b.line - 1, col: self.ll(b.line - 1) };
-            if a.col <= self.first_nb(a.line).col {
-                self.apply(Range { a: Pos { line: a.line, col: 0 }, b: Pos { line: b.line, col: b.col }, line: true }, op, Some(c), black, clip);
-                return;
-            }
+            line = a.col <= self.first_nb(a.line).col;
         }
-        self.apply(Range { a, b, line: false }, op, Some(c), black, clip);
+        let r = if line { self.lines(a.line, b.line) } else { Range { a, b, line } };
+        self.apply(r, op, Some(c), black, clip);
     }
 
-    /// Applies operator `op` to `r`.
+    /// Applies operator `op` to `r`. `orig` is where the cursor was, if some operators should leave it in that column.
     pub(super) fn apply(&mut self, r: Range, op: &str, orig: Option<Pos>, black: bool, clip: &mut dyn Clip) {
-        let _ = orig;
-        let n = self.nlines();
-        match (op, r.line) {
-            ("y", _) | ("d", _) | ("c", _) => {}
-            _ => {}
-        }
-        let text = if r.line { (r.a.line..=r.b.line).map(|l| self.buf.lines[l].text.as_str()).collect::<Vec<_>>().join("\n") } else { self.buf.slice(r.a, r.b) };
+        let orig_col = orig.map_or(0, |o| o.col);
         match op {
             "y" => {
-                self.yank(text, r.line, black, clip);
-                self.cursor = if r.line { Pos { line: r.a.line.min(orig.map_or(usize::MAX, |o| o.line)), col: orig.map_or(0, |o| if o.line == r.a.line { o.col } else { 0 }) } } else { r.a };
-                if r.line && orig.is_none() {
-                    self.cursor = Pos { line: r.a.line, col: 0 };
-                }
+                self.yank(&r, black, clip);
+                let stays = r.line && orig.is_some_and(|o| o.line == r.a.line);
+                self.cursor = if stays { Pos { line: r.a.line, col: orig_col } } else { r.a };
                 self.clamp_normal();
             }
-            "d" | "c" => {
-                self.yank(text, r.line, black, clip);
-                if r.line && op == "c" {
-                    let ind = self.indent_of(r.a.line);
-                    self.edit(Pos { line: r.a.line, col: 0 }, Pos { line: r.b.line, col: self.ll(r.b.line) }, &ind);
-                    self.cursor = Pos { line: r.a.line, col: ind.len() };
-                } else if r.line {
-                    let (a, b) = if r.b.line + 1 < n {
-                        (Pos { line: r.a.line, col: 0 }, Pos { line: r.b.line + 1, col: 0 })
-                    } else if r.a.line > 0 {
-                        (Pos { line: r.a.line - 1, col: self.ll(r.a.line - 1) }, Pos { line: r.b.line, col: self.ll(r.b.line) })
-                    } else {
-                        (Pos { line: 0, col: 0 }, Pos { line: r.b.line, col: self.ll(r.b.line) })
-                    };
-                    self.edit(a, b, "");
-                    let l = r.a.line.min(self.nlines() - 1);
-                    self.cursor = self.first_nb(l);
-                } else {
-                    self.edit(r.a, r.b, "");
-                    self.cursor = r.a;
-                }
+            "d" => {
+                self.yank(&r, black, clip);
+                self.delete_range(&r);
                 self.want = None;
-                if op == "c" {
-                    self.enter_insert();
-                } else {
-                    self.clamp_normal();
-                }
+                self.clamp_normal();
+            }
+            "c" => {
+                self.yank(&r, black, clip);
+                // whole lines leave one line with the indentation of the first
+                let keep = if r.line { self.indent_of(r.a.line) } else { String::new() };
+                self.edit(r.a, r.b, &keep);
+                self.cursor = Pos { line: r.a.line, col: r.a.col + keep.len() };
+                self.want = None;
+                self.enter_insert();
             }
             "<" | ">" => {
                 for l in r.a.line..=r.b.line {
-                    let t = self.buf.lines[l].text.clone();
-                    if t.is_empty() {
-                        continue;
-                    }
-                    if op == ">" {
-                        self.edit(Pos { line: l, col: 0 }, Pos { line: l, col: 0 }, &" ".repeat(TAB_WIDTH));
-                    } else {
-                        let k = t.chars().take_while(|c| *c == ' ').count().min(TAB_WIDTH);
-                        let k = if k == 0 && t.starts_with('\t') { 1 } else { k };
-                        self.edit(Pos { line: l, col: 0 }, Pos { line: l, col: k }, "");
-                    }
+                    self.shift_line(l, op == ">");
                 }
                 self.cursor = self.first_nb(r.a.line);
             }
-            "gu" | "gU" | "g~" => {
-                let new = match op {
-                    "gu" => text.to_lowercase(),
-                    "gU" => text.to_uppercase(),
-                    _ => swap_case(&text),
-                };
-                if r.line {
-                    for (k, l) in (r.a.line..=r.b.line).enumerate() {
-                        let t = self.buf.lines[l].text.clone();
-                        let s = new.split('\n').nth(k).unwrap_or("").to_string();
-                        self.edit(Pos { line: l, col: 0 }, Pos { line: l, col: t.len() }, &s);
-                    }
-                    self.cursor = Pos { line: r.a.line, col: orig.map_or(0, |o| o.col) };
-                } else {
-                    self.edit(r.a, r.b, &new);
-                    self.cursor = r.a;
-                }
-            }
+            "gu" => self.change_case(&r, orig_col, |s| s.to_lowercase()),
+            "gU" => self.change_case(&r, orig_col, |s| s.to_uppercase()),
+            "g~" => self.change_case(&r, orig_col, swap_case),
             "gc" => {
-                let (pre, post) = comment_of(&self.path);
-                let lines: Vec<usize> = (r.a.line..=r.b.line).filter(|l| !self.buf.lines[*l].text.trim().is_empty()).collect();
-                let all = lines.iter().all(|l| self.buf.lines[*l].text.trim_start().starts_with(pre));
-                let min_ind = lines.iter().map(|l| self.indent_of(*l).len()).min().unwrap_or(0);
-                for l in lines {
-                    let t = self.buf.lines[l].text.clone();
-                    if all {
-                        let ind = self.indent_of(l).len();
-                        let mut end = ind + pre.len();
-                        if t[end..].starts_with(' ') {
-                            end += 1;
-                        }
-                        self.edit(Pos { line: l, col: ind }, Pos { line: l, col: end }, "");
-                        if !post.is_empty() {
-                            let t = self.buf.lines[l].text.clone();
-                            if let Some(s) = t.trim_end().strip_suffix(post) {
-                                let s = s.trim_end().len();
-                                self.edit(Pos { line: l, col: s }, Pos { line: l, col: t.len() }, "");
-                            }
-                        }
-                    } else {
-                        self.edit(Pos { line: l, col: min_ind }, Pos { line: l, col: min_ind }, &format!("{pre} "));
-                        if !post.is_empty() {
-                            let e = Pos { line: l, col: self.ll(l) };
-                            self.edit(e, e, &format!(" {post}"));
-                        }
-                    }
-                }
-                self.cursor = Pos { line: r.a.line, col: orig.map_or(0, |o| o.col) };
+                self.toggle_comment(r.a.line, r.b.line);
+                self.cursor = Pos { line: r.a.line, col: orig_col };
                 self.clamp_normal();
             }
             _ => {}
@@ -207,10 +113,103 @@ impl Tab {
         self.anchor = None;
     }
 
-    fn yank(&mut self, text: String, line: bool, black: bool, clip: &mut dyn Clip) {
+    fn delete_range(&mut self, r: &Range) {
+        if !r.line {
+            self.edit(r.a, r.b, "");
+            self.cursor = r.a;
+            return;
+        }
+        // take the line break after the lines, or the one before them at the end of the file
+        let (a, b) = if r.b.line + 1 < self.nlines() {
+            (r.a, Pos { line: r.b.line + 1, col: 0 })
+        } else if r.a.line > 0 {
+            (Pos { line: r.a.line - 1, col: self.ll(r.a.line - 1) }, r.b)
+        } else {
+            (r.a, r.b)
+        };
+        self.edit(a, b, "");
+        self.cursor = self.first_nb(r.a.line.min(self.nlines() - 1));
+    }
+
+    fn shift_line(&mut self, l: usize, right: bool) {
+        let t = &self.buf.lines[l].text;
+        let start = Pos { line: l, col: 0 };
+        if t.is_empty() {
+            return;
+        }
+        if right {
+            self.edit(start, start, &" ".repeat(TAB_WIDTH));
+        } else {
+            let k = if t.starts_with('\t') { 1 } else { run_end(t, 0, |c| c == ' ').min(TAB_WIDTH) };
+            self.edit(start, Pos { line: l, col: k }, "");
+        }
+    }
+
+    fn change_case(&mut self, r: &Range, orig_col: usize, f: impl Fn(&str) -> String) {
+        if !r.line {
+            let new = f(&self.buf.slice(r.a, r.b));
+            self.edit(r.a, r.b, &new);
+            self.cursor = r.a;
+            return;
+        }
+        for l in r.a.line..=r.b.line {
+            let new = f(&self.buf.lines[l].text);
+            self.set_line(l, &new);
+        }
+        self.cursor = Pos { line: r.a.line, col: orig_col };
+    }
+
+    /// `gc`: uncomments the lines if all of them are comments, else comments them.
+    fn toggle_comment(&mut self, a: usize, b: usize) {
+        let (pre, post) = comment_of(&self.path);
+        let lines: Vec<usize> = (a..=b).filter(|l| !self.buf.lines[*l].text.trim().is_empty()).collect();
+        let all = lines.iter().all(|l| self.buf.lines[*l].text.trim_start().starts_with(pre));
+        let min_ind = lines.iter().map(|l| self.indent_of(*l).len()).min().unwrap_or(0);
+        for l in lines {
+            if all {
+                self.uncomment_line(l, pre, post);
+            } else {
+                self.comment_line(l, min_ind, pre, post);
+            }
+        }
+    }
+
+    fn comment_line(&mut self, l: usize, col: usize, pre: &str, post: &str) {
+        let at = Pos { line: l, col };
+        self.edit(at, at, &format!("{pre} "));
+        if !post.is_empty() {
+            let end = Pos { line: l, col: self.ll(l) };
+            self.edit(end, end, &format!(" {post}"));
+        }
+    }
+
+    fn uncomment_line(&mut self, l: usize, pre: &str, post: &str) {
+        let ind = self.indent_of(l).len();
+        let mut end = ind + pre.len();
+        if self.buf.lines[l].text[end..].starts_with(' ') {
+            end += 1;
+        }
+        self.edit(Pos { line: l, col: ind }, Pos { line: l, col: end }, "");
+        if post.is_empty() {
+            return;
+        }
+        let t = &self.buf.lines[l].text;
+        if let Some(s) = t.trim_end().strip_suffix(post) {
+            let (from, to) = (s.trim_end().len(), t.len());
+            self.edit(Pos { line: l, col: from }, Pos { line: l, col: to }, "");
+        }
+    }
+
+    /// Replaces the text of line `l`.
+    pub(super) fn set_line(&mut self, l: usize, new: &str) {
+        self.edit(Pos { line: l, col: 0 }, Pos { line: l, col: self.ll(l) }, new);
+    }
+
+    fn yank(&mut self, r: &Range, black: bool, clip: &mut dyn Clip) {
         if black {
             return;
         }
+        let (text, line) = (self.buf.slice(r.a, r.b), r.line);
         let clipped = if line { format!("{text}\n") } else { text.clone() };
         self.vim.reg = text;
         self.vim.reg_line = line;
@@ -231,7 +230,7 @@ impl Tab {
         })
     }
 
-    pub(super) fn put(&mut self, text: &str, line: bool, after: bool, n: usize, _vis_line: bool, _eol: bool) {
+    pub(super) fn put(&mut self, text: &str, line: bool, after: bool, n: usize) {
         let c = self.cursor;
         if line {
             let body = vec![text; n].join("\n");
@@ -246,7 +245,7 @@ impl Tab {
             }
         } else {
             let body = text.repeat(n);
-            let at = if after && self.ll(c.line) > 0 { Pos { line: c.line, col: c.col + self.buf.lines[c.line].text[c.col..].chars().next().map_or(0, |x| x.len_utf8()) } } else { c };
+            let at = if after { Pos { line: c.line, col: c.col + self.char_len(c) } } else { c };
             self.edit(at, at, &body);
             // cursor on the last pasted char (single line) or at the start (multi-line)
             if body.contains('\n') {
@@ -266,15 +265,12 @@ impl Tab {
             }
             let end = Pos { line: l, col: self.ll(l) };
             let next = self.buf.lines[l + 1].text.clone();
-            let rest = next.trim_start();
-            let cur_empty_or_ws = self.buf.lines[l].text.is_empty() || self.buf.lines[l].text.ends_with(' ');
-            let sep = if spaces && !rest.is_empty() && !cur_empty_or_ws && !rest.starts_with(')') { " " } else { "" };
-            let (rest, sep) = if spaces { (rest.to_string(), sep) } else { (next.clone(), "") };
-            self.edit(end, Pos { line: l + 1, col: next.len() }, &format!("{sep}{rest}"));
-            self.cursor = Pos { line: l, col: end.col + if sep.is_empty() && end.col > 0 { 0 } else { 0 } };
-            if !sep.is_empty() {
-                self.cursor.col = end.col;
-            }
+            let joined = if spaces { next.trim_start() } else { &next };
+            let t = &self.buf.lines[l].text;
+            let needs_space = spaces && !t.is_empty() && !t.ends_with(' ') && !joined.is_empty() && !joined.starts_with(')');
+            let sep = if needs_space { " " } else { "" };
+            self.edit(end, Pos { line: l + 1, col: next.len() }, &format!("{sep}{joined}"));
+            self.cursor = end;
         }
     }
 
@@ -284,33 +280,26 @@ impl Tab {
         if (down && l + 1 >= n) || (!down && l == 0) {
             return;
         }
-        let (a, b) = if down { (l, l + 1) } else { (l - 1, l) };
-        let ta = self.buf.lines[a].text.clone();
-        let tb = self.buf.lines[b].text.clone();
-        self.edit(Pos { line: a, col: 0 }, Pos { line: b, col: tb.len() }, &format!("{tb}\n{ta}"));
-        self.cursor = Pos { line: if down { l + 1 } else { l - 1 }, col: self.cursor.col.min(self.ll(if down { l + 1 } else { l - 1 })) };
+        let to = if down { l + 1 } else { l - 1 };
+        let (a, b) = (l.min(to), l.max(to));
+        let swapped = format!("{}\n{}", self.buf.lines[b].text, self.buf.lines[a].text);
+        self.edit(Pos { line: a, col: 0 }, Pos { line: b, col: self.ll(b) }, &swapped);
+        self.cursor = Pos { line: to, col: self.cursor.col.min(self.ll(to)) };
     }
 
     pub(super) fn vim_undo(&mut self, undo: bool) {
-        let stack = |s: &Self| if undo { s.undo.last().map(|e| (e.group, e.at)) } else { s.redo.last().map(|e| (e.group, e.at)) };
-        let Some((g, _)) = stack(self) else {
-            self.vim.msg = if undo { "Already at oldest change".into() } else { "Already at newest change".into() };
+        // group and place of the next change to undo or redo
+        let next = |s: &Self| if undo { s.undo.last() } else { s.redo.last() }.map(|e| (e.group, e.at));
+        let Some((group, mut at)) = next(self) else {
+            self.vim.msg = if undo { "Already at oldest change" } else { "Already at newest change" }.into();
             return;
         };
-        let mut at = None::<Pos>;
-        while let Some((gg, a)) = stack(self) {
-            if gg != g {
-                break;
-            }
-            at = Some(at.map_or(a, |x| x.min(a)));
+        while let Some((_, a)) = next(self).filter(|(g, _)| *g == group) {
+            at = at.min(a);
             self.undo_redo(undo);
         }
-        if let Some(a) = at {
-            self.cursor = Pos { line: a.line.min(self.nlines() - 1), col: a.col };
-            if self.cursor.col > self.ll(self.cursor.line) {
-                self.cursor.col = self.ll(self.cursor.line);
-            }
-        }
+        let line = at.line.min(self.nlines() - 1);
+        self.cursor = Pos { line, col: at.col.min(self.ll(line)) };
         self.anchor = None;
         self.clamp_normal();
     }

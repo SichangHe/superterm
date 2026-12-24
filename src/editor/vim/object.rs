@@ -4,150 +4,113 @@ use super::*;
 impl Tab {
     pub(super) fn text_object(&self, k: &str, o: &str) -> Option<Range> {
         let inner = k == "i";
-        let c = self.cursor;
-        let t = &self.buf.lines[c.line].text;
-        let ch = |a: usize, b: usize| Some(Range { a: Pos { line: c.line, col: a }, b: Pos { line: c.line, col: b }, line: false });
         match o {
-            "w" | "W" => {
-                let big = o == "W";
-                let kind = |x: char| cls(x, big);
-                let cur = t[c.col..].chars().next()?;
-                let k0 = kind(cur);
-                let (mut a, mut b) = (c.col, c.col);
-                while let Some(x) = t[..a].chars().next_back().filter(|x| kind(*x) == k0) {
-                    a -= x.len_utf8();
-                }
-                while let Some(x) = t[b..].chars().next().filter(|x| kind(*x) == k0) {
-                    b += x.len_utf8();
-                }
-                if !inner {
-                    let b0 = b;
-                    if k0 != 1 {
-                        while let Some(x) = t[b..].chars().next().filter(|x| kind(*x) == 1) {
-                            b += x.len_utf8();
-                        }
-                    }
-                    if k0 == 1 || b == b0 {
-                        if k0 != 1 {
-                            while let Some(x) = t[..a].chars().next_back().filter(|x| kind(*x) == 1) {
-                                a -= x.len_utf8();
-                            }
-                        } else {
-                            while let Some(x) = t[b..].chars().next().filter(|x| kind(*x) != 1) {
-                                b += x.len_utf8();
-                            }
-                        }
-                    }
-                }
-                ch(a, b)
-            }
-            "\"" | "'" | "`" => {
-                let q = o.chars().next()?;
-                let idx: Vec<usize> = t.char_indices().filter(|(_, x)| *x == q).map(|(i, _)| i).collect();
-                let (s, e) = idx.chunks(2).filter(|w| w.len() == 2).map(|w| (w[0], w[1])).find(|(s, e)| c.col <= *e && c.col >= *s).or_else(|| idx.chunks(2).filter(|w| w.len() == 2).map(|w| (w[0], w[1])).find(|(s, _)| *s >= c.col))?;
-                if inner {
-                    ch(s + 1, e)
-                } else {
-                    let mut b = e + 1;
-                    let mut a = s;
-                    if t[b..].starts_with(' ') {
-                        while t[b..].starts_with(' ') {
-                            b += 1;
-                        }
-                    } else {
-                        while t[..a].ends_with(' ') {
-                            a -= 1;
-                        }
-                    }
-                    ch(a, b)
-                }
-            }
-            "(" | ")" | "b" | "[" | "]" | "{" | "}" | "B" | "<" | ">" => {
-                let (open, close) = match o {
-                    "(" | ")" | "b" => ('(', ')'),
-                    "[" | "]" => ('[', ']'),
-                    "{" | "}" | "B" => ('{', '}'),
-                    _ => ('<', '>'),
-                };
-                // search backwards for the unmatched opener, then forward for its closer
-                let mut q = c;
-                let mut depth = 0;
-                let start = loop {
-                    match self.ch_at(q) {
-                        Some(x) if x == close && q != c => depth += 1,
-                        Some(x) if x == open => {
-                            if depth == 0 {
-                                break q;
-                            }
-                            depth -= 1;
-                        }
-                        _ => {}
-                    }
-                    q = self.back(q)?;
-                };
-                let mut q = start;
-                let mut depth = 0;
-                let end = loop {
-                    match self.ch_at(q) {
-                        Some(x) if x == open => depth += 1,
-                        Some(x) if x == close => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break q;
-                            }
-                        }
-                        _ => {}
-                    }
-                    q = self.fwd(q)?;
-                };
-                if !inner {
-                    return Some(Range { a: start, b: self.fwd(end)?, line: false });
-                }
-                let (mut a, mut b) = (self.fwd(start)?, end);
-                // `i{` over a multi-line block: whole lines inside
-                if a.line < b.line && a.col == self.ll(a.line) && self.buf.lines[b.line].text[..b.col].trim().is_empty() {
-                    a = Pos { line: a.line + 1, col: 0 };
-                    b = Pos { line: b.line - 1, col: self.ll(b.line - 1) };
-                    if a.line > b.line {
-                        return None;
-                    }
-                    return Some(Range { a, b, line: true });
-                }
-                if a.col == self.ll(a.line) && a.line < b.line {
-                    a = Pos { line: a.line + 1, col: 0 };
-                }
-                Some(Range { a, b, line: false })
-            }
-            "p" => {
-                let blank = |l: usize| self.buf.lines[l].text.trim().is_empty();
-                let n = self.nlines();
-                let b0 = blank(c.line);
-                let (mut a, mut b) = (c.line, c.line);
-                while a > 0 && blank(a - 1) == b0 {
-                    a -= 1;
-                }
-                while b + 1 < n && blank(b + 1) == b0 {
-                    b += 1;
-                }
-                if !inner {
-                    if b + 1 < n {
-                        b += 1;
-                        while b + 1 < n && blank(b + 1) != b0 && blank(b + 1) == !b0 && false {
-                            b += 1;
-                        }
-                        let nb = blank(b);
-                        while b + 1 < n && blank(b + 1) == nb {
-                            b += 1;
-                        }
-                    } else {
-                        while a > 0 && blank(a - 1) != b0 {
-                            a -= 1;
-                        }
-                    }
-                }
-                Some(Range { a: Pos { line: a, col: 0 }, b: Pos { line: b, col: self.ll(b) }, line: true })
-            }
+            "w" | "W" => self.word_object(inner, o == "W"),
+            "\"" | "'" | "`" => self.quote_object(inner, o.chars().next()?),
+            "(" | ")" | "b" => self.bracket_object(inner, '(', ')'),
+            "[" | "]" => self.bracket_object(inner, '[', ']'),
+            "{" | "}" | "B" => self.bracket_object(inner, '{', '}'),
+            "<" | ">" => self.bracket_object(inner, '<', '>'),
+            "p" => Some(self.paragraph_object(inner)),
             _ => None,
         }
+    }
+
+    /// The part `a..b` of the cursor line.
+    fn in_line(&self, a: usize, b: usize) -> Range {
+        let line = self.cursor.line;
+        Range { a: Pos { line, col: a }, b: Pos { line, col: b }, line: false }
+    }
+
+    fn word_object(&self, inner: bool, big: bool) -> Option<Range> {
+        let col = self.cursor.col;
+        let t = &self.buf.lines[self.cursor.line].text;
+        let kind = |x: char| cls(x, big);
+        let k0 = kind(t[col..].chars().next()?);
+        let mut a = run_start(t, col, |x| kind(x) == k0);
+        let mut b = run_end(t, col, |x| kind(x) == k0);
+        if !inner && k0 == 1 {
+            b = run_end(t, b, |x| kind(x) != 1);
+        } else if !inner {
+            // the space after the word, or before it if there is none after
+            let word_end = b;
+            b = run_end(t, b, |x| kind(x) == 1);
+            if b == word_end {
+                a = run_start(t, a, |x| kind(x) == 1);
+            }
+        }
+        Some(self.in_line(a, b))
+    }
+
+    fn quote_object(&self, inner: bool, q: char) -> Option<Range> {
+        let col = self.cursor.col;
+        let t = &self.buf.lines[self.cursor.line].text;
+        let at: Vec<usize> = t.match_indices(q).map(|(i, _)| i).collect();
+        // the pair around the cursor, else the next pair
+        let mut pairs = at.chunks_exact(2).map(|w| (w[0], w[1]));
+        let (a, end) = pairs.clone().find(|(s, e)| (*s..=*e).contains(&col)).or_else(|| pairs.find(|(s, _)| *s >= col))?;
+        if inner {
+            return Some(self.in_line(a + 1, end));
+        }
+        let b = run_end(t, end + 1, |x| x == ' ');
+        Some(self.in_line(if b == end + 1 { run_start(t, a, |x| x == ' ') } else { a }, b))
+    }
+
+    fn bracket_object(&self, inner: bool, open: char, close: char) -> Option<Range> {
+        let start = self.unmatched_open(open, close)?;
+        let end = self.partner(start, open, close, true)?;
+        if !inner {
+            return Some(Range { a: start, b: self.fwd(end)?, line: false });
+        }
+        let mut a = self.fwd(start)?;
+        if a.line < end.line && a.col == self.ll(a.line) {
+            // `i{` over a multi-line block: whole lines inside
+            if self.buf.lines[end.line].text[..end.col].trim().is_empty() {
+                return (a.line + 1 < end.line).then(|| self.lines(a.line + 1, end.line - 1));
+            }
+            a = Pos { line: a.line + 1, col: 0 };
+        }
+        Some(Range { a, b: end, line: false })
+    }
+
+    /// Searches backwards from the cursor for the bracket that is still open there.
+    fn unmatched_open(&self, open: char, close: char) -> Option<Pos> {
+        let mut q = self.cursor;
+        let mut depth = 0;
+        loop {
+            match self.ch_at(q) {
+                Some(x) if x == close && q != self.cursor => depth += 1,
+                Some(x) if x == open && depth == 0 => return Some(q),
+                Some(x) if x == open => depth -= 1,
+                _ => {}
+            }
+            q = self.back(q)?;
+        }
+    }
+
+    fn paragraph_object(&self, inner: bool) -> Range {
+        let blank = |l: usize| self.buf.lines[l].text.trim().is_empty();
+        // first and last line of the block of blank (or not blank) lines that `l` is in
+        let first = |mut l: usize| {
+            while l > 0 && blank(l - 1) == blank(l) {
+                l -= 1;
+            }
+            l
+        };
+        let last = |mut l: usize| {
+            while l + 1 < self.nlines() && blank(l + 1) == blank(l) {
+                l += 1;
+            }
+            l
+        };
+        let (mut a, mut b) = (first(self.cursor.line), last(self.cursor.line));
+        if !inner {
+            if b + 1 < self.nlines() {
+                b = last(b + 1);
+            } else if a > 0 {
+                a = first(a - 1);
+            }
+        }
+        self.lines(a, b)
     }
 }
