@@ -41,7 +41,7 @@ fn main() {
     }
 }
 
-// 🧑 "Terminal plus editor experience. ... the inverse of, VS Code, and still be native."
+// The app must be native and terminal-first, with an editor beside the terminal.
 // Terminal is the main surface; the editor pane appears only when a shell asks for a file.
 fn run() -> Result<(), String> {
     gtk::init().map_err(|e| e.to_string())?;
