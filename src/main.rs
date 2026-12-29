@@ -58,7 +58,7 @@ impl Root {
         Ok(())
     }
 
-    // 🧑 "Render documents nicely in. Something like an HTML. But that that can also be interacted with."
+    // Shows a formatted Markdown or HTML document whose links and checkboxes work.
     fn view_doc(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
         match &self.doc {
             Some(d) => d.update(cx, |d, cx| {
@@ -251,7 +251,7 @@ impl Render for Root {
     }
 }
 
-// 🧑 "Terminal plus editor experience. ... the inverse of, VS Code, and still be native."
+// The app must be native and terminal-first, with an editor beside the terminal.
 // Terminal is the main surface; the editor pane appears only when a shell asks for a file.
 fn run() -> Result<(), String> {
     let sock = ctl::sock_path();

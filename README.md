@@ -34,7 +34,7 @@ superterm send TEXT   # type TEXT into the terminal (escapes: \n \r \t \e)
 Keys: `F6` swap focus terminal/editor, `Ctrl+W` close editor tab, `Ctrl+PageUp/Down` switch tabs,
 `Ctrl+Shift+C/V` (Linux) / `Cmd+C/V` (mac) copy/paste. Drag selects (double/triple click: word/line), wheel scrolls history.
 Apps that enable mouse reporting get the mouse; hold Shift to select instead. 
-Editor pane: modal, like the maintainer's LazyVim (`F7` toggles modal/plain editing, `SUPERTERM_VIM=0` starts plain).
+Editor pane: modal, LazyVim-style (`F7` toggles modal/plain editing, `SUPERTERM_VIM=0` starts plain).
 Normal/insert/visual (char, line) modes, counts, operators (`d c y > < gu gU g~ gc`) with motions and text objects, `.`, `u`/`Ctrl+R`,
 `/` search, `:w :q :wq :x :q! :%s/a/b/g :N`, yank/delete/paste through the system clipboard (`clipboard=unnamed`), `jk`/`kj` leave insert,
 relative line numbers, block/bar cursor. `Ctrl+S` saves, `Ctrl+W` closes the tab, `Ctrl+PageUp/Down` switch tabs, mouse and wheel work.

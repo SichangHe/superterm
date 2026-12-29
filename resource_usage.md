@@ -1,7 +1,7 @@
 # Resource usage
 (authored by agents unless marked 🧑)
 
-🧑 Rule: "Do not stress disks, understand CPU/RAM/IO stress; check and make sure no code you run does, including third-party code."
+Lists the CPU, memory and disk load of everything this repo runs, third-party code included. None of it may stress the disks.
 
 Checked: 2026-12-18, commit e549c8f. Static reading only; nothing was run or measured for this check.
 

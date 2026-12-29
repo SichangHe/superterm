@@ -1,4 +1,4 @@
-//! Insert mode, with the maintainer's `jk` and math mappings.
+//! Insert mode, with `jk` and math mappings.
 use super::*;
 
 impl Tab {
@@ -26,7 +26,7 @@ impl Tab {
                 self.vim.recent.clear();
                 self.leave_insert();
             }
-            // jk / kj leave insert mode (maintainer's mapping)
+            // jk / kj leave insert mode
             "k" | "j" if prev.last().is_some_and(|p| p != tok && (p == "j" || p == "k")) && self.buf.lines[c.line].text[..c.col].ends_with(['j', 'k']) => {
                 self.vim.recent.clear();
                 let a = Pos { line: c.line, col: c.col - 1 };
@@ -38,7 +38,7 @@ impl Tab {
                 }
                 self.leave_insert();
             }
-            // <Space><Space>m -> $$<Left>; then another m -> display math block (maintainer's mappings)
+            // <Space><Space>m -> $$<Left>; then another m -> display math block
             "m" if prev.len() >= 2 && prev[prev.len() - 2..].iter().all(|k| k == " ") && self.buf.lines[c.line].text[..c.col].ends_with("  ") => {
                 self.edit(Pos { line: c.line, col: c.col - 2 }, c, "$$");
                 self.cursor.col -= 1;

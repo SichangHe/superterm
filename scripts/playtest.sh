@@ -23,7 +23,7 @@ drag() { keys "mv:$(at $1 $2)" bd:1 "mv:$(at $3 $4)" bu:1; }
 send() { "$bin" send "$1"; sleep 0.5; }
 # `cap N FILE` captures N raw bytes the terminal sends the shell, shown as `cat -v`, into FILE.
 printf '%s\n' 'cap() { stty raw -echo; head -c "$1" | cat -v > "$2"; stty sane; }' > "$work/cap.sh"
-# tmux.conf semantics of the maintainer (prefix C-a, hjkl navigate, v/b split, mouse, clipboard)
+# A customized tmux.conf: prefix, pane and split keys that are not the defaults, mouse, clipboard
 cat > "$work/mytmux.conf" <<'EOF'
 unbind C-b
 set -g prefix C-a
@@ -39,7 +39,6 @@ set -g mouse on
 set -g default-terminal "xterm-256color"
 set -s set-clipboard on
 set -g allow-passthrough on
-set-option -g pane-active-border-style fg=red
 EOF
 
 # --- typing, colors, emoji/CJK, scrollback wheel, `superterm open/send`, focus swap, resize ---
@@ -186,7 +185,7 @@ send 'seq 1 200\n'; keys wheel:-10,700,300; shot tmux-wheel
 send 'q'; send 'tmux -L st kill-server\n'
 }
 
-# --- OSC 52 clipboard, tmux with the maintainer's keys ---
+# --- OSC 52 clipboard, tmux with customized keys ---
 part_tmux() {
 send 'clear\n'
 # OSC 52 write -> app clipboard (paste proves it); read request (?) must not leak the clipboard

@@ -1,4 +1,4 @@
-//! Modal (Vim/Neovim-style) editing for the editor pane, following the maintainer's LazyVim setup:
+//! Modal (Vim/Neovim-style) editing for the editor pane, LazyVim-style:
 //! normal/insert/visual(char, line) modes, counts, operators + motions + text objects, registers via the
 //! system clipboard (`clipboard=unnamed`), `.` repeat, `u`/`Ctrl+R` by change group, `/` search, `:` commands,
 //! `jk`/`kj` to leave insert, relative line numbers, 3-line scrolloff. Child of `editor`, so it works on `Tab` internals.

@@ -49,7 +49,7 @@
 - `src/main.rs`: arg dispatch, `Root` view (tabs + status bar around the editor canvas), focus cue = accent bar
 
 ## Document pane (`superterm view FILE`)
-🧑 "Render documents nicely in. Something like an HTML. But that that can also be interacted with."
+Must show Markdown and HTML files formatted, with working links, checkboxes and scrolling.
 - `src/doc.rs`, pure: Markdown -> HTML (`pulldown-cmark`) -> DOM (`html5ever`) -> flat `Vec<Block>`; HTML enters at the second step
   - one block = text, code, image, table row or rule, plus indent, quote and list marker; `docview` draws each with GPUI elements in a virtualized `list`
   - a checkbox is a glyph in the text with `Style::check`; both glyphs have equal byte length, so toggling keeps span ranges
@@ -65,8 +65,8 @@
   (`html5ever` is quadratic in depth) and blocks the window, `<details>` always open,
   table cells past 64 per row are dropped
 
-## Modal editing (LazyVim setup)
-Source of truth is the maintainer's `~/.config/nvim` (LazyVim + `lua/config/{keymaps,options}.lua`, `general_options.lua`). `src/editor/vim.rs` and `src/editor/vim/` (child module of
+## Modal editing (LazyVim-style)
+Follows Neovim with LazyVim's default keys, plus the extra mappings and options listed below. `src/editor/vim.rs` and `src/editor/vim/` (child module of
 `editor`, works on `Tab` internals) is a key-token state machine: `Editor::key` turns a `KeyDownEvent` into a token (`x`, `<Esc>`, `<C-r>`, `<A-j>`), `Tab::vim_key`
 interprets it. Clipboard goes through the `Clip` trait, so `cargo test` unit-tests the logic without a window. `F7` toggles modal/plain editing (`:set novim` / `:set vim`
 too; `SUPERTERM_VIM=0` starts plain); the plain mode is the earlier non-modal editor and keeps its own playtest.
@@ -82,11 +82,10 @@ too; `SUPERTERM_VIM=0` starts plain); the plain mode is the earlier non-modal ed
   - registers: unnamed register is the system clipboard (`clipboard=unnamed`): every yank/delete writes it, `p`/`P` read it; linewise-ness is remembered while the clipboard still holds our text,
     otherwise a trailing newline means linewise. `"_` black hole is honored, other named registers are ignored
   - ex: `:w :wq :x :q :q! :bd :bn :bp :e! :noh :set (vim|novim)`, `:N`, ranges `.`, `$`, `%`, `a,b`, `'<,'>`, `:s/pat/rep/[g]` (literal text, not regex), `:d`, `:j`
-  - maintainer's mappings: insert `jk`/`kj` = `<Esc>` (300 ms `timeoutlen`), insert `<Space><Space>m` = `$$<Left>` and `<Space><Space>mm` = display-math block,
+  - extra mappings: insert `jk`/`kj` = `<Esc>` (300 ms `timeoutlen`), insert `<Space><Space>m` = `$$<Left>` and `<Space><Space>mm` = display-math block,
     LazyVim `Ctrl+S` save, `Alt+j/k` move line, `]b`/`[b` next/previous buffer (tab), `<Esc>`/`Ctrl+C` leave modes, `gcc`/`gc` comment toggle by file extension
-  - options mirrored: `relativenumber` (current line shows 0), `scrolloff=3`, `colorcolumn=80` line, `expandtab`/`shiftwidth=4`/`tabstop=4`, autoindent, `confirm`-like `:q` refusal (E37)
-- deliberately not mirrored (no sense in a plain editor pane): `<leader>` mappings that shell out or need plugins (`<Space>co/cu` open in VS Code/Cursor, `<Space>dv` Diffview, `<Space>db` dapui,
-  `<Space>l` `:lua`, `<Space>vvvv` scrollbind split, `<Space>rrrr` reload, icon picker, fzf-lua, LSP, completion, treesitter, spell, `hlsearch` highlights, lazy.nvim)
+  - options, fixed: `relativenumber` (current line shows 0), `scrolloff=3`, `colorcolumn=80` line, `expandtab`/`shiftwidth=4`/`tabstop=4`, autoindent, `confirm`-like `:q` refusal (E37)
+- deliberately left out (no sense in a plain editor pane): `<leader>` mappings, plugins, Lua, LSP, completion, treesitter, spell, `hlsearch` highlights
 - gaps: regex in `/` and `:s` (literal only, smartcase kept), visual block `Ctrl+V` (falls back to char visual), macros `q`/`@`, marks, named registers, `Ctrl+O/I` jumplist, `Ctrl+E/Y` scroll,
   `zz/zt/zb` approximate, `gv`, `R` replace mode, insert `Ctrl+R/N/P`, counts on insert (`3ix`), `{`/`}` and `%` as visual-block, folds, windows/splits (`Ctrl+W` is tab close, not the window prefix),
   `it`/`at` tag objects, dot-repeat of visual-mode commands, search highlighting and incremental search, soft-wrap-aware `gj/gk`, `:s` flags other than `g`, the 300 ms timeout for `<Space><Space>m`
@@ -94,12 +93,12 @@ too; `SUPERTERM_VIM=0` starts plain); the plain mode is the earlier non-modal ed
   `.` replays without pauses, so an inserted `j`, pause, `k` ends the repeated insert there
 
 ## tmux, ssh, Neovim (macOS first)
-Decision: no built-in multiplexer for now. The terminal's job is to be a faithful host for real `ssh`, real `tmux` and Neovim; the
-workflow in the maintainer's configs (tmux prefix `C-a`, `h/j/k/l` pane moves, `v`/`b` splits, `mouse on`, `set-clipboard on`,
-`allow-passthrough on`, `escape-time 0`, kitty `macos_option_as_alt`, `Cmd+Left/Right` = line start/end, `Cmd+T` tabs) keeps working unchanged.
+Decision: no built-in multiplexer for now. The terminal's job is to be a faithful host for real `ssh`, real `tmux` and Neovim; user's
+own tmux and Neovim configs must keep working unchanged: any prefix and pane keys, `mouse on`, `set-clipboard on`, `allow-passthrough on`,
+`escape-time 0`, Option as Alt on macOS.
 Rationale:
-- tmux is what survives ssh disconnects and is what the maintainer already uses on remotes; a built-in multiplexer would only cover
-  local panes, duplicate it, and diverge from the muscle memory. Built-in panes/tabs cost a layout tree, per-pane pty/vt, focus and
+- tmux is what survives ssh disconnects and is already common on remotes; a built-in multiplexer would only cover
+  local panes, duplicate it, and use different keys. Built-in panes/tabs cost a layout tree, per-pane pty/vt, focus and
   resize logic, so they are deferred until the real-tmux path is solid and a concrete gap appears (local tabs like kitty `Cmd+T`, and
   scrollback search, are the likely first ones)
 - if panes are added later, `superterm open` must keep working from any of them: `SUPERTERM_SOCK` is per-window, not per-pane, so it already would
@@ -109,7 +108,7 @@ Rationale:
   - OSC 52 clipboard write (`src/term.rs` `Osc52`): scanned from the pty stream across chunk boundaries, base64 decoded into the system clipboard.
     tmux `set-clipboard on` emits it, also through ssh. Clipboard read (`?`) is deliberately ignored so remote programs cannot read the clipboard
   - `TERM=xterm-256color` + `COLORTERM=truecolor` locally. Over ssh `COLORTERM` is not forwarded, so tmux started remotely would drop to 256 colors:
-    add `set -as terminal-features ',xterm-256color:RGB'` to tmux.conf (tested; the maintainer's tmux.conf lacks it). Neovim inside tmux then
+    add `set -as terminal-features ',xterm-256color:RGB'` to tmux.conf (tested). Neovim inside tmux then
     gets truecolor given `termguicolors` (LazyVim sets it)
   - `superterm open FILE` inside a tmux started before the window existed (stale/missing `SUPERTERM_SOCK`): `ctl::find_sock` falls back to the newest
     live `superterm-*.sock` in `$XDG_RUNTIME_DIR`/tmp. Better long-term: `set -ga update-environment SUPERTERM_SOCK` in tmux.conf
@@ -117,7 +116,7 @@ Rationale:
     server) and set `SUPERTERM_SOCK` remotely. Tested with a throwaway sshd. Limitation: paths are sent as-is, so the editor opens the *local* file
     of that path, not the remote one
 - Neovim is not installed in the test environment; vim stands in for it in the playtest (same mouse/keyboard protocols).
-  The maintainer's kitty-scrollback.nvim relies on kitty remote control and has no equivalent here yet
+- gap: Neovim plugins that rely on kitty remote control do not work here
 
 ## Build
 - `scripts/build-vt.sh` pins ghostty commit + Zig version, outputs to git-ignored `data/vt`
